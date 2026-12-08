@@ -1,0 +1,545 @@
+"""Движок авторотации: change_ip (дешево) или recreate (удалить + купить новую)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from datetime import datetime, timedelta
+
+from sqlmodel import Session, select
+
+from ..models import RotationLog, ServerNode, Setting, utcnow
+from .providers.base import ProviderError
+from .providers.registry import get_provider
+from . import ownership, settings_store, telegram
+from .deploy import marzban_client, panel_host  # noqa: F401
+
+log = logging.getLogger("rotation")
+
+# Кэш «уже предупредили про этот IP»: без него плановые прогоны каждые 5 минут
+# превратятся в спам. Не ключ спеки, поэтому пишем в Setting напрямую.
+ALERT_CACHE_KEY = "rotation_alert_cache"
+ALERT_TTL_HOURS = 12
+
+
+def _alert_cache(db: Session) -> dict[str, str]:
+    row = db.get(Setting, ALERT_CACHE_KEY)
+    if not row or not row.value:
+        return {}
+    try:
+        data = json.loads(row.value)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _recent_alerts(db: Session) -> set[str]:
+    now = datetime.utcnow()
+    fresh: set[str] = set()
+    for address, stamp in _alert_cache(db).items():
+        try:
+            when = datetime.fromisoformat(stamp)
+        except ValueError:
+            continue
+        if now - when < timedelta(hours=ALERT_TTL_HOURS):
+            fresh.add(address)
+    return fresh
+
+
+def _remember_alerts(db: Session, addresses: list[str]) -> None:
+    if not addresses:
+        return
+    now = datetime.utcnow()
+    cache = {
+        address: stamp
+        for address, stamp in _alert_cache(db).items()
+        if _is_fresh(stamp, now)
+    }
+    for address in addresses:
+        cache[address] = now.isoformat(timespec="seconds")
+    row = db.get(Setting, ALERT_CACHE_KEY) or Setting(key=ALERT_CACHE_KEY, value="")
+    row.value = json.dumps(cache, ensure_ascii=False)
+    row.updated_at = utcnow()
+    db.add(row)
+    db.commit()
+
+
+def _is_fresh(stamp: str, now: datetime) -> bool:
+    try:
+        return now - datetime.fromisoformat(stamp) < timedelta(hours=ALERT_TTL_HOURS)
+    except ValueError:
+        return False
+
+
+
+def _guard(db: Session, settings: dict, provider: str, server_id: str) -> None:
+    """Страховки перед сменой IP. `0` = ограничение выключено.
+
+    Лимит и cooldown придуманы против «пайп ушёл в цикл и жжёт деньги», но
+    ручные замены оператор может не ограничивать: обнулил в настройках —
+    пайп не блокируется.
+    """
+    limit = settings_store.get_int(db, "rotation_daily_limit", 3)
+    if limit > 0:
+        # created_at — timezone-aware поле: naive datetime.utcnow() ломает SQL-биндинг
+        # («Datetime values must have timezone information»).
+        today = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        rows = db.exec(select(RotationLog).where(RotationLog.created_at >= today)).all()
+        if len([r for r in rows if r.status != "error"]) >= limit:
+            raise ProviderError(
+                f"дневной лимит ротаций исчерпан ({limit}); "
+                "отключить — «Настройки → Авторотация → Лимит ротаций в сутки» = 0"
+            )
+    cooldown = settings_store.get_int(db, "rotation_cooldown_hours", 6)
+    if cooldown <= 0:
+        return
+    since = utcnow() - timedelta(hours=cooldown)
+    recent = db.exec(select(RotationLog).where(
+        RotationLog.provider == provider,
+        RotationLog.provider_server_id == server_id,
+        RotationLog.created_at >= since,
+        RotationLog.status != "error",
+    )).all()
+    if recent:
+        raise ProviderError(
+            f"cooldown: сервер уже ротировали менее {cooldown} ч назад; "
+            "отключить — «Настройки → Авторотация → Cooldown на сервер» = 0"
+        )
+
+
+def _start_log(db: Session, provider: str, server_id: str, strategy: str, old_ip: str) -> RotationLog:
+    entry = RotationLog(provider=provider, provider_server_id=server_id,
+                        strategy=strategy, old_ip=old_ip, status="started")
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+    return entry
+
+
+def _finish_log(db: Session, entry: RotationLog, status: str, new_ip: str = "",
+                message: str = "") -> None:
+    entry.status = status
+    entry.new_ip = new_ip
+    entry.message = message[:2000]
+    db.add(entry)
+    db.commit()
+    # Адреса изменились — карта «IP → хостинг» в чекере устарела.
+    ownership.invalidate()
+
+
+def _node_for_ip(db: Session, ip: str) -> ServerNode | None:
+    if not ip:
+        return None
+    return db.exec(select(ServerNode).where(ServerNode.ip == ip)).first()
+
+
+async def _wait_new_ip(provider, server_id: str, old_ip: str,
+                       timeout: float = 180.0) -> str:
+    """Провайдер меняет IP не мгновенно: ждём, пока в списке появится другой.
+
+    Раньше здесь был один sleep(5) + один запрос, из-за чего change_ip часто
+    возвращал старый адрес и ротация «не срабатывала». Aeza применяет смену за
+    60–110 с, поэтому запас по времени обязателен.
+
+    Hostes не меняет адрес, а покупает второй: у сервера остаются оба IP,
+    поэтому сравниваем не «поле ip», а весь набор адресов (`all_ips`).
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        await asyncio.sleep(5)
+        try:
+            servers = await provider.list_servers()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("%s: список серверов недоступен (%s)", provider.key, exc)
+            continue
+        current = next((item for item in servers if item.id == server_id), None)
+        if not current:
+            continue
+        fresh = [ip for ip in current.all_ips if ip and ip != old_ip]
+        if fresh:
+            return fresh[0]
+    return ""
+
+
+def guard_report(db: Session) -> dict:
+    """Что помешает запустить ротацию прямо сейчас.
+
+    `_guard` бросает ошибку на шаге «смена IP» — это уже пятый этап пайпа:
+    оператор видит зелёные «адрес/нода/домен», а потом красное «лимит
+    исчерпан». Поэтому те же правила считаем заранее и отдаём в UI, чтобы
+    кнопка «Заменить» была заблокирована с понятной причиной.
+    """
+    limit = settings_store.get_int(db, "rotation_daily_limit", 3)
+    cooldown = settings_store.get_int(db, "rotation_cooldown_hours", 6)
+    now = utcnow()
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = db.exec(select(RotationLog).where(RotationLog.created_at >= today)).all()
+    # Неудачные попытки (нет баланса, отказ API) лимит не расходуют — так же,
+    # как в _guard.
+    used = len([row for row in rows if row.status != "error"])
+
+    servers: dict[str, dict] = {}
+    since = now - timedelta(hours=cooldown)
+    recent = [] if cooldown <= 0 else db.exec(select(RotationLog).where(
+        RotationLog.created_at >= since,
+        RotationLog.status != "error",
+    )).all()
+    for row in recent:
+        key = f"{row.provider}:{row.provider_server_id}"
+        last_at = row.created_at
+        try:
+            stamp = last_at if isinstance(last_at, datetime) else datetime.fromisoformat(str(last_at))
+        except ValueError:
+            continue
+        until = stamp + timedelta(hours=cooldown)
+        prev = servers.get(key)
+        if prev and datetime.fromisoformat(prev["until"]) >= until:
+            continue
+        servers[key] = {
+            "provider": row.provider,
+            "server_id": row.provider_server_id,
+            "last_at": stamp.isoformat(timespec="seconds"),
+            "until": until.isoformat(timespec="seconds"),
+        }
+
+    return {
+        "now": now.isoformat(timespec="seconds"),
+        "daily_limit": limit,
+        "used_today": used,
+        "left_today": max(0, limit - used) if limit > 0 else None,
+        "exhausted": limit > 0 and used >= limit,
+        "cooldown_hours": cooldown,
+        "servers": servers,
+    }
+
+
+async def execute(provider_key: str, server_id: str, db: Session, settings: dict,
+                  strategy: str | None = None) -> dict:
+    strategy = strategy or settings.get("rotation_strategy") or "change_ip"
+    provider = get_provider(provider_key, settings)
+    if not provider.configured:
+        raise ProviderError(f"{provider.label}: не задан API-ключ")
+    _guard(db, settings, provider_key, server_id)
+
+    servers = await provider.list_servers()
+    current = next((s for s in servers if s.id == server_id), None)
+    old_ip = current.ip if current else ""
+    entry = _start_log(db, provider_key, server_id, strategy, old_ip)
+
+    try:
+        if strategy == "change_ip":
+            result = await provider.change_ip(server_id)
+            # Hostes отдаёт новый адрес самим ответом на покупку IP: ждать и
+            # гадать по списку серверов не нужно (но фолбэк оставляем).
+            new_ip = str(result.get("new_ip") or "") or \
+                await _wait_new_ip(provider, server_id, old_ip) or old_ip
+
+            node = _node_for_ip(db, old_ip)
+            hosts: list[str] = []
+            if new_ip and new_ip != old_ip:
+                client = marzban_client(settings)
+                if node and node.marzban_node_id:
+                    await client.update_node(node.marzban_node_id, address=new_ip)
+                    node.ip = new_ip
+                    db.add(node)
+                    db.commit()
+                    # Без reconnect мастер остаётся на старой сессии и пишет error.
+                    try:
+                        await client.reattach(node.marzban_node_id)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("нода %s не переподключилась: %s",
+                                    node.marzban_node_id, exc)
+                # Нода переехала, а хосты (адреса из подписки) остались на старом
+                # IP — подписка отдавала бы мёртвый адрес. Перевешиваем.
+                if settings_store.get_bool(db, "rotation_hosts_sync"):
+                    try:
+                        hosts = await client.sync_hosts_address(old_ip, new_ip)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("хосты Marzban не перевешены: %s", exc)
+            _finish_log(db, entry, "done", new_ip,
+                        f"change_ip: {result}; хосты: {hosts or '—'}")
+            await telegram.notify(
+                settings,
+                f"🔄 <b>Ротация (смена IP)</b>\n{provider.label} #{server_id}\n"
+                f"{old_ip} → {new_ip or '?'}\n"
+                f"хостов обновлено: {len(hosts)}",
+            )
+            return {"status": "done", "old_ip": old_ip, "new_ip": new_ip,
+                    "provider": provider_key, "hosts": hosts,
+                    "details": {key: result.get(key) for key in
+                                ("charged", "ips", "price_checked", "currency")
+                                if result.get(key) is not None}}
+
+        # Заказ новой машины — платная операция, а удаление идёт первым: без
+        # проверки цены и баланса нехватка денег оставила бы проект без сервера.
+        config = None
+        load_config = getattr(provider, "server_config", None)
+        if callable(load_config):
+            try:
+                # Копируем продукт/ОС/тариф удаляемой машины: заказ «по настройке»
+                # с productId из каталога часто оказывался пустышкой.
+                config = await load_config(server_id)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("конфиг сервера %s не прочитан: %s", server_id, exc)
+        preview = getattr(provider, "order_preview", None)
+        quote = {}
+        if callable(preview) and config:
+            quote = await preview(config)
+        await provider.delete_server(server_id)
+        created = await provider.create_server(config) if config else await provider.create_server()
+        _finish_log(db, entry, "done", "", f"recreate: {created}; quote: {quote}")
+        await telegram.notify(
+            settings,
+            f"🔄 <b>Ротация (пересоздание)</b>\n{provider.label} #{server_id} удалён\n"
+            f"новый сервер: {created}\nДальше — модуль «Автонода» для развёртывания.",
+        )
+        return {"status": "created", "old_ip": old_ip, "provider": provider_key,
+                "created": created, "next": "разверните ноду через модуль «Автонода»"}
+    except Exception as exc:
+        _finish_log(db, entry, "error", "", f"{type(exc).__name__}: {exc}")
+        await telegram.notify(
+            settings, f"⚠️ <b>Ротация не удалась</b>\n{provider.label} #{server_id}\n{exc}"
+        )
+        raise
+
+
+# --- реакция на блокировки (по данным IP-чекера) -----------------------------
+async def resolve_node_by_ip(db: Session, settings: dict, address: str) -> ServerNode | None:
+    """Нода не заводилась через «Автоноду» — ищем владельца IP у провайдеров.
+
+    Без этой привязки авто-ротация не может сменить IP: панель не знает, какой
+    сервер у хостера соответствует выпавшему адресу.
+    """
+    from .providers.registry import REGISTRY
+
+    for key in REGISTRY:
+        provider = get_provider(key, settings)
+        if not provider.configured:
+            continue
+        try:
+            servers = await provider.list_servers()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("%s: список серверов недоступен (%s)", key, exc)
+            continue
+        match = next((item for item in servers
+                      if address in item.all_ips), None)
+        if not match:
+            continue
+        # У Hostes после «замены» на сервере остаются оба IP: поиск по старому
+        # адресу нашёл бы тот же сервер и наплодил дублей ServerNode.
+        known = db.exec(select(ServerNode).where(
+            ServerNode.provider == key,
+            ServerNode.provider_server_id == match.id,
+        )).first()
+        if known:
+            return known
+        node = ServerNode(name=match.name or address, ip=address, provider=key,
+                          provider_server_id=match.id, status="connected")
+        db.add(node)
+        db.commit()
+        db.refresh(node)
+        log.info("нода привязана по IP: %s → %s #%s", address, key, match.id)
+        return node
+    return None
+
+
+async def bind_nodes(db: Session, settings: dict, addresses: list[str] | None = None) -> dict:
+    """Привязка «IP → сервер у провайдера» для уже работающих нод."""
+    targets = addresses or [
+        node.ip for node in db.exec(select(ServerNode)).all() if node.ip
+    ]
+    if not targets:
+        targets = list(blocked_report(db)["items_addresses"])
+    bound: list[dict] = []
+    missing: list[str] = []
+    for address in targets:
+        if not address:
+            continue
+        node = _node_for_ip(db, address)
+        if node and node.provider and node.provider_server_id:
+            continue
+        node = await resolve_node_by_ip(db, settings, address)
+        if node:
+            bound.append({"address": address, "provider": node.provider,
+                          "provider_server_id": node.provider_server_id,
+                          "name": node.name})
+        else:
+            missing.append(address)
+    return {"bound": bound, "missing": missing}
+
+
+def blocked_report(db: Session) -> dict:
+    """Что «сгорело» прямо сейчас — для UI и для автоматики."""
+    from .checks import failing_addresses  # локальный импорт: checks зовёт нас
+
+    threshold = settings_store.get_int(db, "ping_fail_threshold", 3)
+    items = []
+    for address, info in sorted(failing_addresses(db, threshold).items()):
+        node = _node_for_ip(db, address)
+        items.append({
+            **info,
+            "node_name": node.name if node else "",
+            "provider": node.provider if node else "",
+            "provider_server_id": node.provider_server_id if node else "",
+            "rotatable": bool(node and node.provider and node.provider_server_id),
+        })
+    return {
+        "threshold": threshold,
+        "auto": settings_store.get_bool(db, "rotation_auto"),
+        "hosts_sync": settings_store.get_bool(db, "rotation_hosts_sync"),
+        "items": items,
+        "items_addresses": [item["address"] for item in items],
+    }
+
+
+async def link_marzban_node(db: Session, settings: dict, node: ServerNode) -> dict | None:
+    """Сопоставить запись ServerNode с нодой в Marzban по её адресу.
+
+    Ноды, развёрнутые до появления «Автоноды», лежат в базе без marzban_node_id.
+    Без этой привязки пайп замены IP не может обновить Node.address, и мастер
+    продолжает стучаться на старый адрес.
+    """
+    if not (settings.get("marzban_base_url") or "").strip() or not node.ip:
+        return None
+    try:
+        nodes = await marzban_client(settings).list_nodes()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Marzban: список нод недоступен (%s)", exc)
+        return None
+    match = next((item for item in nodes
+                  if str(item.get("address", "")).strip() == node.ip), None)
+    if not match:
+        return None
+    node_id = match.get("id")
+    if node_id is not None and node.marzban_node_id != node_id:
+        node.marzban_node_id = int(node_id)
+        db.add(node)
+        db.commit()
+        log.info("нода %s привязана к Marzban #%s", node.ip, node_id)
+    return {"ip": node.ip, "marzban_node_id": node.marzban_node_id,
+            "marzban_name": match.get("name", "")}
+
+
+async def bind_marzban_nodes(db: Session, settings: dict) -> dict:
+    """Массовое сопоставление: все ServerNode ↔ ноды Marzban по адресу."""
+    if not (settings.get("marzban_base_url") or "").strip():
+        return {"linked": [], "unmatched": [], "nodes": 0,
+                "error": "не задан URL мастер-панели Marzban"}
+    try:
+        nodes = await marzban_client(settings).list_nodes()
+    except Exception as exc:  # noqa: BLE001
+        return {"linked": [], "unmatched": [], "nodes": 0, "error": str(exc)}
+
+    by_ip = {str(item.get("address", "")).strip(): item for item in nodes}
+    linked: list[dict] = []
+    unmatched: list[str] = []
+    for node in db.exec(select(ServerNode)).all():
+        match = by_ip.get(node.ip)
+        if not match:
+            unmatched.append(node.ip)
+            continue
+        node_id = match.get("id")
+        if node_id is not None and node.marzban_node_id != node_id:
+            node.marzban_node_id = int(node_id)
+            db.add(node)
+            db.commit()
+        linked.append({"ip": node.ip, "marzban_node_id": node.marzban_node_id,
+                       "marzban_name": match.get("name", "")})
+    return {"linked": linked, "unmatched": unmatched, "nodes": len(nodes)}
+
+
+async def repair_hosts(db: Session, settings: dict) -> dict:
+    """Ремонт подписки: хосты, застрявшие на старых IP после прошлых ротаций."""
+    live_ips = {node.ip for node in db.exec(select(ServerNode)).all() if node.ip}
+    pairs: dict[str, str] = {}
+    for row in db.exec(select(RotationLog).where(RotationLog.status == "done")).all():
+        if row.old_ip and row.new_ip and row.new_ip in live_ips:
+            pairs[row.old_ip] = row.new_ip
+    if not pairs:
+        return {"updated": [], "pairs": {}}
+
+    client = marzban_client(settings)
+    updated: list[str] = []
+    for old_ip, new_ip in pairs.items():
+        try:
+            updated.extend(await client.sync_hosts_address(old_ip, new_ip))
+        except Exception as exc:  # noqa: BLE001
+            raise ProviderError(f"Marzban: {exc}") from exc
+    return {"updated": updated, "pairs": pairs}
+
+
+async def handle_blocks(db: Session, settings: dict) -> dict:
+    """Серия провалов IP → уведомление, а в авторежиме — смена IP.
+
+    Вызывается после каждого прогона проверок. Без авторежима только предупреждает
+    (не чаще раза в ALERT_TTL_HOURS на адрес), чтобы не спамить каждый прогон.
+    """
+    from .checks import failing_addresses, mark_verdict
+
+    threshold = settings_store.get_int(db, "ping_fail_threshold", 3)
+    failing = failing_addresses(db, threshold)
+    if not failing:
+        return {"blocked": 0, "rotated": [], "alerted": [], "skipped": []}
+
+    auto = settings_store.get_bool(db, "rotation_auto")
+    already = _recent_alerts(db)
+    rotated: list[dict] = []
+    alerted: list[str] = []
+    skipped: list[dict] = []
+
+    for address, info in sorted(failing.items()):
+        node = _node_for_ip(db, address)
+        fails = info.get("fails", threshold)
+        detail = str(info.get("detail") or "без деталей")[:160]
+
+        if not (node and node.provider and node.provider_server_id) and address not in already:
+            # Первый раз видим этот IP выпавшим — пробуем опознать сервер у хостера
+            # (ноды, развёрнутые до появления «Автоноды», в базе отсутствуют).
+            node = await resolve_node_by_ip(db, settings, address) or node
+
+        if not (node and node.provider and node.provider_server_id):
+            skipped.append({"address": address,
+                            "reason": "нода не найдена в «Автоноде» — менять IP нечем"})
+            if address not in already:
+                alerted.append(address)
+                await telegram.notify(
+                    settings,
+                    f"⚠️ <b>IP выпал</b>\n{address} — {fails} прогонов подряд\n{detail}\n"
+                    "Ноды нет в «Автоноде»: ротация только вручную.",
+                )
+            continue
+
+        if not auto:
+            skipped.append({"address": address, "reason": "авторежим выключен"})
+            if address not in already:
+                alerted.append(address)
+                await telegram.notify(
+                    settings,
+                    f"⚠️ <b>IP выпал</b>\n{address} — {fails} прогонов подряд\n{detail}\n"
+                    f"{node.name} ({node.provider} #{node.provider_server_id})\n"
+                    "Авторежим выключен — смена IP ждёт подтверждения.",
+                )
+            continue
+
+        try:
+            result = await execute(node.provider, node.provider_server_id, db, settings)
+            mark_verdict(db, address, "blocked_by_rkn", f"авторотация: {fails} провалов")
+            rotated.append({"address": address, **result})
+        except ProviderError as exc:
+            skipped.append({"address": address, "reason": str(exc)})
+            if address not in already:
+                alerted.append(address)
+                await telegram.notify(
+                    settings, f"⚠️ <b>Ротация не выполнена</b>\n{address}\n{exc}"
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.exception("ротация %s не удалась", address)
+            skipped.append({"address": address, "reason": f"{type(exc).__name__}: {exc}"})
+
+    _remember_alerts(db, alerted)
+    log.info("блокировки: %s выпало, ротаций %s, уведомлений %s",
+             len(failing), len(rotated), len(alerted))
+    return {"blocked": len(failing), "rotated": rotated,
+            "alerted": alerted, "skipped": skipped}
+

@@ -1,0 +1,179 @@
+const jsonHeaders = { "Content-Type": "application/json" };
+
+async function request<T = any>(path: string, options: RequestInit = {}): Promise<T> {
+  const response = await fetch(path, {
+    credentials: "include",
+    ...options,
+    headers: { ...jsonHeaders, ...(options.headers || {}) },
+  });
+  const text = await response.text();
+  let data: any = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { detail: text };
+  }
+  if (!response.ok) {
+    const error = new Error(data?.detail || `HTTP ${response.status}`) as
+      Error & { status?: number };
+    // Статус нужен вызывающему коду: 401 (сессия истекла) и 404 (журнал
+    // задачи пропал после рестарта) лечатся по-разному, а текст у них общий.
+    error.status = response.status;
+    throw error;
+  }
+  return data as T;
+}
+
+export type SettingsField = {
+  key: string;
+  group: string;
+  type: string;
+  label: string;
+  help: string;
+  options: string[];
+  value: string;
+  is_set: boolean;
+};
+
+export const api = {
+  me: () => request<{ username: string }>("/api/auth/me"),
+  login: (username: string, password: string) =>
+    request("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) }),
+  logout: () => request("/api/auth/logout", { method: "POST" }),
+
+  settings: () => request<{ fields: SettingsField[]; groups: string[] }>("/api/settings"),
+  saveSettings: (values: Record<string, string>) =>
+    request("/api/settings", { method: "PUT", body: JSON.stringify({ values }) }),
+  testMarzban: () => request("/api/settings/test/marzban", { method: "POST" }),
+  testTelegram: () => request("/api/settings/test/telegram", { method: "POST" }),
+
+  deploy: (payload: Record<string, unknown>) =>
+    request<{ job: any }>("/api/deploy", { method: "POST", body: JSON.stringify(payload) }),
+  deployJob: (id: string) => request<{ job: any; log: string[] }>(`/api/deploy/${id}`),
+  servers: () => request<{ servers: any[] }>("/api/servers"),
+  deleteServer: (id: number) => request(`/api/servers/${id}`, { method: "DELETE" }),
+  marzbanNodes: () => request<{ nodes: any[] }>("/api/marzban/nodes"),
+  marzbanCertificate: () => request<{ certificate: string }>("/api/marzban/certificate"),
+
+  runChecks: () => request<{ batch_id: string; mode: string; results: any[] }>(
+    "/api/checks/run", { method: "POST" }
+  ),
+  refreshSubscription: (url?: string, save = false) =>
+    request<{
+      count: number;
+      configs: number;
+      endpoints: {
+        address: string; port: number; protocol: string;
+        remark: string; security: string; network: string;
+      }[];
+      link: string;
+      fetched_at: string;
+      from_settings: boolean;
+    }>("/api/checks/subscription/refresh", {
+      method: "POST",
+      body: JSON.stringify({ url: url ?? "", save }),
+    }),
+  checkResults: () => request<{ batch_id: string; mode: string; results: any[] }>(
+    "/api/checks/results"
+  ),
+  reputation: (address: string, port: number) =>
+    request("/api/checks/reputation", { method: "POST", body: JSON.stringify({ address, port }) }),
+  mark: (address: string, verdict: string, comment = "") =>
+    request("/api/checks/mark", {
+      method: "POST",
+      body: JSON.stringify({ address, verdict, comment }),
+    }),
+
+  providers: () => request<{ providers: any[]; strategy: string; auto: boolean; daily_limit: number }>(
+    "/api/rotation/providers"
+  ),
+  providerServers: (key: string) => request<{ servers: any[] }>(`/api/rotation/providers/${key}/servers`),
+  rotationPlan: (provider: string, server_id: string) =>
+    request("/api/rotation/plan", { method: "POST", body: JSON.stringify({ provider, server_id }) }),
+  rotate: (provider: string, server_id: string, strategy: string, confirm = true) =>
+    request("/api/rotation/execute", {
+      method: "POST",
+      body: JSON.stringify({ provider, server_id, strategy, confirm }),
+    }),
+  rotationLogs: () => request<{ logs: any[] }>("/api/rotation/logs"),
+  // Предполётная проверка «Заменить»: дневной лимит и cooldown по серверам.
+  // Считается по журналу ротаций, к провайдерам не ходит.
+  rotationLimits: () => request<RotationLimits>("/api/rotation/limits"),
+  blockedIps: () =>
+    request<{
+      threshold: number;
+      auto: boolean;
+      hosts_sync: boolean;
+      items: {
+        address: string; fails: number; detail: string; remark: string;
+        node_name: string; provider: string; provider_server_id: string;
+        rotatable: boolean;
+      }[];
+    }>("/api/rotation/blocked"),
+  repairHosts: () => request<{ updated: string[]; pairs: Record<string, string> }>(
+    "/api/rotation/hosts/repair", { method: "POST" }
+  ),
+  bindNode: (address = "") =>
+    request<{ bound: any[]; missing: string[] }>("/api/rotation/bind", {
+      method: "POST",
+      body: JSON.stringify({ address }),
+    }),
+  // Сопоставить записи «Автоноды» с нодами Marzban по IP (для обновления адреса).
+  bindMarzban: () =>
+    request<{
+      linked: { ip: string; marzban_node_id: number; marzban_name: string }[];
+      unmatched: string[];
+      nodes: number;
+      error?: string;
+    }>("/api/rotation/bind/marzban", { method: "POST" }),
+  // Кнопка «Заменить»: у каждого хостинга свой сценарий (change_ip / recreate).
+  replaceIp: (address: string, dryRun = false, strategy = "") =>
+    request<{ job: ReplaceJob }>("/api/rotation/replace", {
+      method: "POST",
+      body: JSON.stringify({ address, dry_run: dryRun, ...(strategy ? { strategy } : {}) }),
+    }),
+  replaceJob: (jobId: string) =>
+    request<{ job: ReplaceJob; log: string[] }>(`/api/rotation/replace/${jobId}`),
+  replaceJobs: () => request<{ jobs: ReplaceJob[] }>("/api/rotation/replace/jobs"),
+};
+
+export type ReplaceStep = {
+  name: string;
+  status: "ok" | "warn" | "skip" | "error";
+  detail: string;
+  at: string;
+};
+
+// Ответ GET /api/rotation/limits — те же правила, что проверяет backend перед
+// сменой IP. servers ключуется как "<provider>:<provider_server_id>".
+export type RotationLimits = {
+  now: string;
+  daily_limit: number;
+  used_today: number;
+  // null — лимит отключён (daily_limit = 0), остаток не считается.
+  left_today: number | null;
+  exhausted: boolean;
+  cooldown_hours: number;
+  servers: Record<string, {
+    provider: string;
+    server_id: string;
+    last_at: string;
+    until: string;
+  }>;
+};
+
+export type ReplaceJob = {
+  id: string;
+  address: string;
+  strategy: string;
+  dry_run: boolean;
+  status: "pending" | "running" | "done" | "error";
+  step: string;
+  steps: ReplaceStep[];
+  old_ip: string;
+  new_ip: string;
+  domain: string;
+  message: string;
+  started_at: number;
+  finished_at: number | null;
+};

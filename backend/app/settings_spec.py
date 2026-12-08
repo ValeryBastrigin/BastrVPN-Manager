@@ -1,0 +1,265 @@
+"""Реестр настроек панели.
+
+Каждый пункт описывает поле: ключ, группа, подпись, тип и значение по умолчанию.
+Фронтенд рисует формы «Настроек» из этого реестра — ничего нехардкожено в UI.
+"""
+from __future__ import annotations
+
+MARK = "BSTVPN_EOF"
+
+FIREWALL_SCRIPT = r"""#!/usr/bin/env bash
+# BastrVPN Manager: firewall для Marzban-ноды.
+# Переменные передаются панелью: PANEL_IP, SSH_PORT, NODE_TCP_PORTS, INBOUND_TCP, INBOUND_UDP
+set -euo pipefail
+SSH_PORT="${SSH_PORT:-22}"
+PANEL_IP="${PANEL_IP:-}"
+NODE_TCP_PORTS="${NODE_TCP_PORTS:-62050 62051}"
+INBOUND_TCP="${INBOUND_TCP:-443 8443}"
+INBOUND_UDP="${INBOUND_UDP:-443 8443}"
+IFACE="${IFACE:-$(ip -4 route show default | awk '{print $5; exit}')}"
+IFACE="${IFACE:-eth0}"
+export DEBIAN_FRONTEND=noninteractive
+systemctl stop apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+apt-get update -qq
+apt-get install -y -qq iptables iptables-persistent
+iptables -F INPUT
+iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A INPUT -m conntrack --ctstate INVALID -j DROP
+iptables -A INPUT -i lo -j ACCEPT
+iptables -A INPUT -p icmp --icmp-type fragmentation-needed -j ACCEPT
+iptables -A INPUT -p icmp --icmp-type destination-unreachable -j ACCEPT
+iptables -A INPUT -p icmp --icmp-type time-exceeded -j ACCEPT
+iptables -A INPUT -p icmp --icmp-type echo-request -m limit --limit 20/s -j ACCEPT
+iptables -A INPUT -p tcp --dport "$SSH_PORT" -m conntrack --ctstate NEW \
+  -m recent --update --seconds 60 --hitcount 8 -j DROP
+iptables -A INPUT -p tcp --dport "$SSH_PORT" -m conntrack --ctstate NEW -m recent --set -j ACCEPT
+if [ -n "$PANEL_IP" ]; then
+  for p in $NODE_TCP_PORTS; do iptables -A INPUT -p tcp -s "$PANEL_IP" --dport "$p" -j ACCEPT; done
+else
+  for p in $NODE_TCP_PORTS; do iptables -A INPUT -p tcp --dport "$p" -j ACCEPT; done
+fi
+for p in $INBOUND_TCP; do iptables -A INPUT -p tcp --dport "$p" -j ACCEPT; done
+for p in $INBOUND_UDP; do iptables -A INPUT -p udp --dport "$p" -j ACCEPT; done
+iptables -P INPUT DROP
+iptables -N DOCKER-USER 2>/dev/null || true
+[ -n "$PANEL_IP" ] && iptables -I OUTPUT 1 -d "$PANEL_IP" -j ACCEPT
+for CHAIN in OUTPUT DOCKER-USER; do
+  iptables -A "$CHAIN" -p tcp -m multiport --dports 25,465,587,2525 -j DROP
+  iptables -A "$CHAIN" -p udp -m multiport --dports 25,465,587,2525 -j DROP
+  iptables -A "$CHAIN" -p tcp --dport 6881:6999 -j DROP
+  iptables -A "$CHAIN" -p udp --dport 6881:6999 -j DROP
+  for NET in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+    iptables -A "$CHAIN" -o "$IFACE" -d "$NET" -j DROP
+  done
+done
+printf 'net.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n' \
+  > /etc/sysctl.d/99-disable-ipv6.conf
+sysctl --system >/dev/null
+install -d /etc/iptables
+iptables-save > /etc/iptables/rules.v4
+ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
+netfilter-persistent save >/dev/null 2>&1 || true
+systemctl enable netfilter-persistent >/dev/null 2>&1 || true
+echo "firewall: OK (iface=$IFACE, panel=${PANEL_IP:-any})"
+"""
+
+_SPEC: list[dict] = [
+    # ── Автонода ────────────────────────────────────────────────────────────
+    {"key": "deploy_command", "group": "Автонода", "type": "textarea",
+     "label": "Команда развёртывания Marzban-ноды",
+     "default": 'sudo bash -c "$(curl -sL https://github.com/Gozargah/Marzban-scripts/raw/master/marzban-node.sh)" @ install',
+     "help": "Выполняется на ноде по SSH (bash -lc) после подключения."},
+    {"key": "deploy_certificate", "group": "Автонода", "type": "textarea",
+     "label": "Сертификат (client cert панели, PEM)", "default": "",
+     "help": "Если пусто — панель заберёт его из Marzban: GET /api/node/settings."},
+    {"key": "deploy_firewall_script", "group": "Автонода", "type": "textarea",
+     "label": "Скрипт firewall для ноды", "default": FIREWALL_SCRIPT,
+     "help": "Запускается на ноде. PANEL_IP / SSH_PORT / NODE_TCP_PORTS панель подставит сама."},
+    {"key": "deploy_firewall_enabled", "group": "Автонода", "type": "bool",
+     "label": "Применять firewall при развёртывании", "default": "true"},
+    {"key": "deploy_restart_node", "group": "Автонода", "type": "bool",
+     "label": "Перезапускать контейнер ноды после установки сертификата",
+     "default": "true"},
+    {"key": "deploy_ssh_key", "group": "Автонода", "type": "secret_textarea",
+     "label": "Приватный SSH-ключ (если вход по ключу)",
+     "default": "", "help": "OpenSSH private key. Пусто — используется пароль из формы."},
+    # ── Marzban ─────────────────────────────────────────────────────────────
+    {"key": "marzban_base_url", "group": "Marzban", "type": "text",
+     "label": "URL мастер-панели", "default": "",
+     "help": "Например https://panel.example.com:8000"},
+    {"key": "marzban_username", "group": "Marzban", "type": "text",
+     "label": "Логин sudo-админа", "default": ""},
+    {"key": "marzban_password", "group": "Marzban", "type": "secret",
+     "label": "Пароль sudo-админа", "default": ""},
+    {"key": "marzban_verify_tls", "group": "Marzban", "type": "bool",
+     "label": "Проверять TLS-сертификат панели", "default": "true"},
+    {"key": "marzban_node_port", "group": "Marzban", "type": "number",
+     "label": "Порт ноды (SERVICE_PORT)", "default": "62050"},
+    {"key": "marzban_api_port", "group": "Marzban", "type": "number",
+     "label": "Порт Xray API ноды", "default": "62051"},
+    {"key": "marzban_usage_coefficient", "group": "Marzban", "type": "number",
+     "label": "Коэффициент расхода трафика", "default": "1"},
+    # ── IP-чекер ────────────────────────────────────────────────────────────
+    {"key": "sub_link", "group": "IP-чекер", "type": "text",
+     "label": "Ссылка на подписку Marzban", "default": "",
+     "help": "Например https://panel.example.com/sub/TOKEN"},
+    {"key": "ping_interval_minutes", "group": "IP-чекер", "type": "number",
+     "label": "Интервал проверки, минут", "default": "5"},
+    {"key": "ping_timeout_seconds", "group": "IP-чекер", "type": "number",
+     "label": "Таймаут одного запроса, сек", "default": "8"},
+    {"key": "ping_attempts", "group": "IP-чекер", "type": "number",
+     "label": "Попыток на адрес", "default": "3"},
+    {"key": "ping_fail_threshold", "group": "IP-чекер", "type": "number",
+     "label": "Порог провалов подряд до ротации", "default": "3",
+     "help": "Сколько прогонов подряд IP должен падать, чтобы панель "
+             "предупредила или сменила IP (см. «Авторотация»)."},
+    {"key": "checks_skip_addresses", "group": "IP-чекер", "type": "text",
+     "label": "Служебные адреса (не проверять)", "default": "1.1.1.1",
+     "help": "Через запятую. В подписке есть хосты-заглушки (сайт, бот, "
+             "поддержка) с адресом 1.1.1.1: туннеля там нет, и без исключения "
+             "они каждый прогон попадают в «выпавшие IP»."},
+    {"key": "check_concurrency", "group": "IP-чекер", "type": "number",
+     "label": "Параллельных проверок", "default": "8"},
+    {"key": "ping_probe_url", "group": "IP-чекер", "type": "text",
+     "label": "URL для проверки через туннель",
+     "default": "https://cp.cloudflare.com/generate_204"},
+    {"key": "neurocat_url", "group": "IP-чекер", "type": "text",
+     "label": "Сайт проверки по узлам (NeuroCat)",
+     "default": "https://neurocat.pro/ip",
+     "help": "Лимит сервиса ~5 проверок в час. Используется как второй уровень."},
+    {"key": "neurocat_enabled", "group": "IP-чекер", "type": "bool",
+     "label": "Использовать второй уровень (NeuroCat)", "default": "true"},
+    # ── Авторотация ─────────────────────────────────────────────────────────
+    {"key": "rotation_strategy", "group": "Авторотация", "type": "select",
+     "label": "Стратегия ротации", "default": "change_ip",
+     "options": ["change_ip", "recreate"],
+     "help": "change_ip — сменить IP у той же машины (дешевле). recreate — удалить и купить новую."},
+    {"key": "rotation_auto", "group": "Авторотация", "type": "bool",
+     "label": "Автоматическая ротация без подтверждения", "default": "false",
+     "help": "Когда включено, IP-чекер при серии провалов (порог «IP-чекера») "
+             "сам меняет IP. Когда выключено — только уведомляет в Telegram."},
+    {"key": "rotation_hosts_sync", "group": "Авторотация", "type": "bool",
+     "label": "Перевешивать хосты Marzban при смене IP", "default": "true",
+     "help": "Хосты — это адреса, которые попадают в подписку. Без синхронизации "
+             "после смены IP подписка продолжает отдавать мёртвый адрес."},
+    {"key": "rotation_daily_limit", "group": "Авторотация", "type": "number",
+     "label": "Лимит ротаций в сутки", "default": "3",
+     "help": "Страховка от «пайп ушёл в цикл и жжёт деньги». 0 — без ограничения."},
+    {"key": "rotation_cooldown_hours", "group": "Авторотация", "type": "number",
+     "label": "Cooldown на сервер, часов", "default": "6",
+     "help": "Запрет менять IP одного и того же сервера чаще, чем раз в N часов. "
+             "0 — без ограничения."},
+    # ── DNS нод ─────────────────────────────────────────────────────────────
+    {"key": "dns_enabled", "group": "DNS нод", "type": "bool",
+     "label": "Обновлять DNS при смене IP", "default": "true",
+     "help": "Адрес ноды в подписке — домен, поэтому смена IP без правки "
+             "A-записи оставит клиентов на мёртвом адресе."},
+    {"key": "dns_provider", "group": "DNS нод", "type": "select",
+     "label": "Провайдер DNS", "default": "cloudflare",
+     "options": ["cloudflare"]},
+    {"key": "dns_api_token", "group": "DNS нод", "type": "secret",
+     "label": "Cloudflare API Token", "default": "",
+     "help": "Dashboard → My Profile → API Tokens → шаблон «Edit zone DNS» "
+             "(Zone.DNS:Edit для зоны нод)."},
+    {"key": "dns_zone", "group": "DNS нод", "type": "text",
+     "label": "Зона", "default": "bastrvpn.site",
+     "help": "Зона, в которой лежат A-записи нод (например de1.bastrvpn.site)."},
+    {"key": "dns_ttl", "group": "DNS нод", "type": "number",
+     "label": "TTL записей, сек", "default": "60",
+     "help": "60 — минимум Cloudflare и максимум скорости переключения клиентов."},
+    {"key": "dns_template", "group": "DNS нод", "type": "text",
+     "label": "Шаблон имени ноды", "default": "{node}.bastrvpn.site",
+     "help": "Используется, если для старого IP не нашлось готовой A-записи."},
+    # ── Хостинги ────────────────────────────────────────────────────────────
+    {"key": "aeza_api_key", "group": "Хостинги", "type": "secret",
+     "label": "Aeza: API-ключ", "default": ""},
+    {"key": "aeza_base_url", "group": "Хостинги", "type": "text",
+     "label": "Aeza: API base URL", "default": "https://my.aeza.net/api/v2"},
+    {"key": "aeza_delete_command", "group": "Хостинги", "type": "text",
+     "label": "Aeza: команда удаления сервиса", "default": "delete"},
+    {"key": "aeza_change_method", "group": "Хостинги", "type": "text",
+     "label": "Aeza: method смены IP", "default": "balance",
+     "help": "Способ оплаты смены IP: balance (с баланса) или slug платежа "
+             "из /billing/payment-methods. Смена IP у Aeza платная (2 ₽)."},
+    {"key": "aeza_order_payload", "group": "Хостинги", "type": "textarea",
+     "label": "Aeza: JSON заказа (резерв)",
+     "default": '{"method":"balance","orders":[{"productId":0,"location":"","paymentTerm":"hour"}]}',
+     "help": "Не нужен: при «Заменить» панель копирует продукт, ОС и тариф "
+             "удаляемой машины. Поле используется, только если конфигурацию "
+             "прочитать не удалось."},
+    {"key": "aeza_order_method", "group": "Хостинги", "type": "text",
+     "label": "Aeza: способ оплаты заказа", "default": "balance",
+     "help": "Способ оплаты новой машины при пересоздании (balance — с баланса)."},
+    {"key": "hostes_api_key", "group": "Хостинги", "type": "secret",
+     "label": "Hostes: API-ключ", "default": "",
+     "help": "my.hostes.io → Developer → API-ключи (sk_live_…). Передаётся "
+             "заголовком Authorization: Bearer."},
+    {"key": "hostes_base_url", "group": "Хостинги", "type": "text",
+     "label": "Hostes: API base URL",
+     "default": "https://api.hostes.io/publicapi"},
+    {"key": "hostes_servers_path", "group": "Хостинги", "type": "text",
+     "label": "Hostes: путь списка серверов", "default": "/servers",
+     "help": "Public API: /servers, /servers/{id}/ips, /account/balance."},
+    {"key": "hostes_location_id", "group": "Хостинги", "type": "text",
+     "label": "Hostes: локация для каталога тарифов", "default": "",
+     "help": "UUID из /locations. Нужен, чтобы смотреть тарифы и цены "
+             "(/configs?location_id=…): оттуда берётся configuration_id "
+             "для JSON заказа. Если в заказе location_id уже указан — "
+             "поле можно не заполнять."},
+    {"key": "hostes_ip_amount", "group": "Хостинги", "type": "number",
+     "label": "Hostes: сколько IP покупать при замене", "default": "1",
+     "help": "У Hostes нет смены IP: «замена» = покупка дополнительного IPv4 "
+             "(около $2 за адрес с баланса). Старый IP остаётся на сервере, "
+             "убрать его можно только в панели."},
+    {"key": "hostes_order_payload", "group": "Хостинги", "type": "textarea",
+     "label": "Hostes: JSON заказа сервера", "default": "",
+     "help": 'Нужен только для стратегии «пересоздать»: name, location_id, '
+             'os_id, configuration_id, period_months (1/3/6/12). '
+             'configuration_id — из /configs?location_id=… (T1…T5/S1…S4). '
+             'Почасовой тариф Public API не поддерживает: поля billing/hours '
+             'будут отклонены, такие машины заказываются в кабинете и в панели '
+             'не видны (HOURLY_NOT_SUPPORTED). Перед заказом панель сверяет '
+             'цену тарифа с балансом.'},
+    {"key": "onedash_api_key", "group": "Хостинги", "type": "secret",
+     "label": "OneDash: API-ключ", "default": ""},
+    {"key": "onedash_base_url", "group": "Хостинги", "type": "text",
+     "label": "OneDash: API base URL", "default": "https://api.rdp-onedash.ru/api"},
+    {"key": "onedash_tariff_id", "group": "Хостинги", "type": "number",
+     "label": "OneDash: tariff_id", "default": ""},
+    {"key": "onedash_location", "group": "Хостинги", "type": "text",
+     "label": "OneDash: локация", "default": "msk"},
+    {"key": "onedash_processor", "group": "Хостинги", "type": "text",
+     "label": "OneDash: процессор", "default": "intel"},
+    {"key": "onedash_system", "group": "Хостинги", "type": "text",
+     "label": "OneDash: ОС (код)", "default": "ubuntu_24"},
+    {"key": "onedash_period_days", "group": "Хостинги", "type": "number",
+     "label": "OneDash: срок аренды, дней", "default": "7"},
+    {"key": "onedash_static_ip", "group": "Хостинги", "type": "bool",
+     "label": "OneDash: выделенный IP", "default": "true"},
+    # ── Уведомления ─────────────────────────────────────────────────────────
+    {"key": "telegram_enabled", "group": "Уведомления", "type": "bool",
+     "label": "Отправлять уведомления в Telegram", "default": "false"},
+    {"key": "telegram_bot_token", "group": "Уведомления", "type": "secret",
+     "label": "Telegram: токен бота", "default": ""},
+    {"key": "telegram_chat_id", "group": "Уведомления", "type": "text",
+     "label": "Telegram: chat_id получателя", "default": ""},
+]
+
+DEFAULTS: dict[str, dict] = {item["key"]: item for item in _SPEC}
+
+SECRET_TYPES = {"secret", "secret_textarea"}
+GROUPS_ORDER = ["Автонода", "Marzban", "IP-чекер", "Авторотация", "DNS нод",
+                "Хостинги", "Уведомления"]
+
+
+def spec_list() -> list[dict]:
+    """Поля в стабильном порядке групп."""
+    ordered: list[dict] = []
+    for group in GROUPS_ORDER:
+        ordered.extend(d for d in _SPEC if d["group"] == group)
+    ordered.extend(d for d in _SPEC if d["group"] not in GROUPS_ORDER)
+    return ordered
+
+
+def is_secret(key: str) -> bool:
+    return DEFAULTS.get(key, {}).get("type") in SECRET_TYPES

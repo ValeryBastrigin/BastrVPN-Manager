@@ -1,0 +1,35 @@
+services:
+  panel:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        XRAY_VERSION: ${XRAY_VERSION:-latest}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+    image: bastrvpn-manager:latest
+    container_name: bastrvpn-panel
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8080
+      DATABASE_URL: sqlite:////srv/data/panel.db
+      DATA_DIR: /srv/data
+      XRAY_BIN: /usr/local/bin/xray
+    ports:
+      - "${PANEL_PORT:-8080}:8080"
+    # Docker Desktop иногда теряет внешний резолв («No address associated with
+    # hostname» на api.cloudflare.com / panel.bastrvpn.site) — пайп замены из-за
+    # этого падал на шаге DNS. Публичные DNS убирают зависимость от хоста.
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    volumes:
+      - ./data:/srv/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

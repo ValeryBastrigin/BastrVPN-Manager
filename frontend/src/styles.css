@@ -1,0 +1,526 @@
+:root {
+  --bg: #0a0f18;
+  --panel: #111827;
+  --panel-2: #172033;
+  --line: #243149;
+  --text: #e6edf7;
+  --muted: #8b9bb4;
+  --accent: #4c8dff;
+  --accent-2: #2f6fd0;
+  --ok: #2ecc71;
+  --warn: #f0b429;
+  --err: #ff5c5c;
+  --radius: 14px;
+  --radius-sm: 10px;
+  --radius-lg: 18px;
+  --radius-pill: 999px;
+  --tap: 44px;
+}
+
+* { box-sizing: border-box; }
+* { -webkit-tap-highlight-color: transparent; }
+
+html { -webkit-text-size-adjust: 100%; }
+
+body {
+  margin: 0;
+  background: radial-gradient(1200px 600px at 15% -10%, #17253c 0%, var(--bg) 55%);
+  color: var(--text);
+  font: 15px/1.55 "Segoe UI", Roboto, system-ui, sans-serif;
+  overscroll-behavior-y: none;
+}
+
+button, input, select, textarea { font: inherit; color: inherit; }
+
+.center { min-height: 100vh; display: grid; place-items: center; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+.mono { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+input.check { width: 22px; height: 22px; accent-color: var(--accent); flex: 0 0 auto; }
+
+.app { display: grid; grid-template-columns: 268px minmax(0, 1fr); min-height: 100vh; }
+
+/* Верхний бар — только для телефона/планшета, на десктопе скрыт. */
+.topbar {
+  display: none;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  padding-top: calc(10px + env(safe-area-inset-top));
+  position: sticky;
+  top: 0;
+  z-index: 60;
+  background: rgba(9, 14, 23, .88);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--line);
+}
+.topbar-brand { display: flex; align-items: center; gap: 8px; font-weight: 700; letter-spacing: .2px; }
+.topbar-title { font-size: 17px; }
+.topbar-user { margin-left: auto; color: var(--muted); font-size: 12px; max-width: 34vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.burger { flex: 0 0 auto; }
+
+.sidebar {
+  display: flex; flex-direction: column; gap: 18px;
+  padding: 20px 16px; border-right: 1px solid var(--line);
+  background: linear-gradient(180deg, #0d1524, #0a1018);
+  position: sticky; top: 0; height: 100vh;
+  z-index: 50;
+}
+.scrim { display: none; }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; letter-spacing: .3px; font-size: 16px; }
+.brand-soft { color: var(--muted); font-weight: 500; margin-left: 2px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+
+.nav { display: flex; flex-direction: column; gap: 6px; }
+.nav-item {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  min-height: var(--tap);
+  padding: 11px 13px; border-radius: var(--radius-sm); border: 1px solid transparent;
+  background: transparent; color: var(--muted); cursor: pointer; text-align: left;
+  font-size: 15px;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.nav-item:hover { background: #16213a; color: var(--text); }
+.nav-item.active { background: #1a2744; border-color: #2b4a7d; color: var(--text); }
+.nav-item.ghost { border-color: var(--line); }
+.sidebar-bottom { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
+
+/* Контент ограничен по ширине, но растягивается на больших мониторах и
+   центрируется: раньше при развороте на весь экран карточки прижимались
+   к левому краю, а справа оставалась пустая полоса.
+   min-width: 0 обязателен: без него широкая таблица распирает grid-колонку
+   и вся страница получает горизонтальную прокрутку. */
+.main { padding: 26px 32px 60px; max-width: 1680px; width: 100%; min-width: 0; margin-inline: auto; }
+
+h1 { font-size: 23px; margin: 0 0 4px; line-height: 1.25; }
+h2 { font-size: 16px; margin: 0 0 12px; }
+.subtitle { color: var(--muted); margin: 0 0 20px; }
+
+.card {
+  background: linear-gradient(180deg, var(--panel), #0f1727);
+  border: 1px solid var(--line); border-radius: var(--radius-lg);
+  padding: 20px; margin-bottom: 18px;
+}
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+
+.grid { display: grid; gap: 14px; }
+.grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+/* ---------- Планшет / телефон: сайдбар уезжает в бургер ---------- */
+@media (max-width: 900px) {
+  body { font-size: 16px; }
+  .app { display: block; min-height: 100dvh; }
+  .topbar { display: flex; }
+
+  .sidebar {
+    position: fixed; top: 0; left: 0; bottom: 0;
+    width: min(84vw, 320px); height: 100dvh;
+    padding: calc(16px + env(safe-area-inset-top)) 14px
+             calc(16px + env(safe-area-inset-bottom));
+    overflow-y: auto; -webkit-overflow-scrolling: touch;
+    transform: translateX(-104%);
+    transition: transform .26s cubic-bezier(.32, .72, 0, 1);
+    box-shadow: none;
+    z-index: 70;
+  }
+  .sidebar.open {
+    transform: none;
+    box-shadow: 24px 0 48px rgba(0, 0, 0, .55);
+  }
+  .scrim {
+    display: block; position: fixed; inset: 0; z-index: 65;
+    background: rgba(4, 8, 14, .62);
+    border: 0; padding: 0; cursor: pointer;
+    backdrop-filter: blur(2px);
+  }
+
+  .nav-item { font-size: 16px; padding: 14px 16px; border-radius: var(--radius); }
+  .brand { font-size: 17px; }
+
+  .main {
+    padding: 16px 14px calc(28px + env(safe-area-inset-bottom));
+    max-width: none;
+  }
+  h1 { font-size: 25px; }
+  h2 { font-size: 17px; }
+  .subtitle { font-size: 14px; line-height: 1.5; margin-bottom: 16px; }
+
+  .card { padding: 16px; border-radius: 20px; margin-bottom: 14px; }
+  .card-head { gap: 10px; margin-bottom: 12px; }
+
+  .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  .grid { gap: 12px; }
+
+  /* Крупные тап-таргеты */
+  .btn { min-height: 48px; padding: 12px 18px; border-radius: 14px; font-size: 15px; }
+  .btn.sm { min-height: 40px; padding: 10px 14px; font-size: 13.5px; border-radius: 12px; }
+  .icon-btn { width: 48px; height: 48px; border-radius: 14px; }
+  input, select, textarea { font-size: 16px; padding: 13px 14px; border-radius: 14px; }
+  textarea { font-size: 13px; }
+  .badge { padding: 5px 12px; font-size: 12.5px; }
+
+  .row { gap: 10px; }
+  .row > .btn { flex: 1 1 auto; }
+
+  .step { grid-template-columns: 1fr; gap: 3px; padding: 10px 12px; }
+  .step-detail { word-break: break-word; }
+
+  .console { height: 44vh; font-size: 12px; border-radius: 14px; }
+  .console.short { max-height: 200px; }
+
+  .auth-card { width: 100%; max-width: 420px; margin-bottom: 0; }
+  .provider { padding: 16px; border-radius: 16px; }
+  .settings-group { margin-bottom: 20px; }
+}
+
+@media (max-width: 380px) {
+  h1 { font-size: 22px; }
+  .main { padding: 14px 10px calc(24px + env(safe-area-inset-bottom)); }
+}
+
+.field { display: flex; flex-direction: column; gap: 6px; }
+.field > label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
+.help { font-size: 12px; color: var(--muted); }
+
+input, select, textarea {
+  background: #0c1422; border: 1px solid var(--line); border-radius: var(--radius-sm);
+  min-height: var(--tap);
+  padding: 11px 13px; outline: none; width: 100%;
+}
+input:focus, select:focus, textarea:focus { border-color: var(--accent-2); box-shadow: 0 0 0 2px #1d3a63; }
+textarea { min-height: 96px; resize: vertical; font-family: "Cascadia Mono", Consolas, monospace; font-size: 13px; }
+textarea.tall { min-height: 180px; }
+
+.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.spacer { flex: 1; }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 42px;
+  padding: 10px 16px; border-radius: 12px; cursor: pointer;
+  border: 1px solid var(--line); background: #15203a; color: var(--text);
+  transition: border-color .15s, background .15s, transform .08s;
+}
+.btn:hover { border-color: #35507f; }
+.btn:active { transform: scale(.985); }
+.btn.primary { background: linear-gradient(180deg, var(--accent), var(--accent-2)); border-color: var(--accent-2); font-weight: 600; }
+.btn.danger { background: #3a1620; border-color: #6b2434; color: #ffb3c0; }
+.btn.ghost { background: transparent; }
+.btn:disabled { opacity: .55; cursor: not-allowed; }
+/* Заблокированная ротация: пунктир объясняет «не нажмётся», не ломая сетку */
+.table-wrap td.actions .btn.ghost:disabled { opacity: .4; border-style: dashed; }
+.btn.sm { min-height: 34px; padding: 7px 10px; font-size: 12.5px; border-radius: 10px; }
+
+.icon-btn {
+  width: var(--tap); height: var(--tap); display: inline-grid; place-items: center; padding: 0;
+  border-radius: 12px; border: 1px solid var(--line); background: #15203a;
+  color: var(--muted); cursor: pointer;
+  transition: color .15s, border-color .15s, background .15s, transform .08s;
+}
+.icon-btn:hover { color: var(--text); border-color: #35507f; }
+.icon-btn:active { transform: scale(.96); }
+.icon-btn.accent {
+  color: #eaf2ff; border-color: var(--accent-2);
+  background: linear-gradient(180deg, var(--accent), var(--accent-2));
+}
+.icon-btn:disabled { opacity: .55; cursor: not-allowed; }
+.icon-btn.spin svg { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: var(--radius-pill); font-size: 12px; border: 1px solid var(--line); background: #0e1626; }
+.badge.ok { color: #b7f5d0; border-color: #1d5c3c; background: #10301f; }
+.badge.warn { color: #ffe2a8; border-color: #6b5220; background: #2e2512; }
+.badge.err { color: #ffc1c1; border-color: #6b2434; background: #33151c; }
+.badge.info { color: #bcd6ff; border-color: #294a7d; background: #14263f; }
+
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 11px 12px; text-align: left; border-bottom: 1px solid #1b2740; vertical-align: middle; }
+td.reason { max-width: 320px; white-space: normal; word-break: break-word; font-size: 12px; color: #ffc1c1; }
+th { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
+tr:last-child td { border-bottom: none; }
+
+/* ---------- Десктоп: таблица не «разваливается» ---------- */
+/* Раньше на широком экране колонки сжимались до переноса: «432 мс» уезжало
+   на две строки, а кнопки «Заменить / блок / ок» строились в два ряда.
+   Обёртка .table-wrap держит прокрутку внутри карточки, если места мало. */
+.table-wrap { width: 100%; min-width: 0; }
+@media (min-width: 761px) {
+  .table-wrap { overflow-x: auto; }
+  .table-wrap > table { min-width: 100%; }
+  .table-wrap th,
+  .table-wrap td { padding: 10px 6px; white-space: nowrap; }
+  .table-wrap td.reason,
+  .table-wrap td[data-label="Локация"] { white-space: normal; }
+  .table-wrap td.reason { min-width: 70px; }
+  /* Подпись сервера переносится по словам, иначе колонка «Хостинг» съедает
+     ширину таблицы на узких десктопах. */
+  .table-wrap .host-server { white-space: nowrap; max-width: 140px; overflow: hidden;
+                             text-overflow: ellipsis; }
+  .table-wrap td.actions > .row { flex-wrap: nowrap; }
+  .table-wrap td.actions .btn, .table-wrap td.actions .icon-btn { flex: 0 0 auto; }
+}
+
+/* Хостинг адреса: бейдж провайдера + имя сервера, чтобы при ручной ротации
+   было видно, какую машину менять в кабинете хостера. */
+.host-cell { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 3px; }
+.host-server { line-height: 1.2; }
+
+/* Серверы провайдера в карточке ротации: строки вместо таблицы — в узкой
+   колонке (1/3 ширины) четыре колонки не влезали и обрезали IP и кнопку. */
+.server-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.server-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 9px 11px; border: 1px solid var(--line); border-radius: 12px;
+  background: #0e1626;
+}
+.server-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.server-main .mono { overflow-wrap: anywhere; }
+.server-row .btn { flex: 0 0 auto; }
+
+/* ---------- Телефон: таблицы превращаются в карточки ---------- */
+@media (max-width: 760px) {
+  table, tbody, tr, td { display: block; width: 100%; }
+  thead {
+    position: absolute; width: 1px; height: 1px; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
+  tbody tr {
+    border: 1px solid var(--line); border-radius: 16px;
+    background: #0e1626; padding: 12px 14px; margin-bottom: 12px;
+  }
+  tbody tr:last-child { margin-bottom: 0; }
+  tbody td {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 8px 0; border: 0;
+    border-bottom: 1px dashed #1b2740;
+    font-size: 14px; text-align: right;
+  }
+  tbody td:last-child { border-bottom: 0; padding-bottom: 0; }
+  tbody td:first-child { padding-top: 0; }
+  tbody td::before {
+    content: attr(data-label);
+    flex: 0 0 88px; text-align: left;
+    font-size: 11px; letter-spacing: .5px; text-transform: uppercase;
+    color: var(--muted); line-height: 1.3;
+  }
+  tbody td[data-label=""]::before { content: none; }
+  tbody td.mono { font-size: 13px; }
+  tbody td.reason {
+    flex-direction: column; align-items: flex-start; text-align: left;
+    gap: 3px; font-size: 13px; padding-bottom: 10px;
+  }
+  tbody td.reason::before { flex: none; }
+  tbody td > .row {
+    justify-content: flex-end; flex-wrap: wrap; gap: 8px; width: 100%;
+  }
+  tbody td > .row > .btn,
+  tbody td > .row > .icon-btn { flex: 0 0 auto; }
+
+  /* Действия: подпись сверху, кнопки — рядом во всю ширину. */
+  tbody td.actions { flex-direction: column; align-items: stretch; gap: 8px; }
+  tbody td.actions::before { flex: none; }
+  tbody td.actions > .row { width: 100%; justify-content: flex-start; gap: 8px; }
+  tbody td.actions > .row > .btn,
+  tbody td.actions > .row > .icon-btn { flex: 1 1 0; min-width: 0; }
+
+  tbody td[data-label=""] { justify-content: flex-end; }
+  tbody td[data-label=""] > .btn { flex: 0 0 auto; }
+
+  /* Домен + IP в одной ячейке: на узком экране IP уезжает на новую строку,
+     а не вылезает за карточку. */
+  tbody td.mono { flex-wrap: wrap; overflow-wrap: anywhere; }
+  tbody td.mono > span.addr { min-width: 0; }
+  tbody td.mono > span.addr-ip { white-space: nowrap; }
+
+  /* Хостинг: бейдж и подпись сервера прижимаем к правому краю, как числа. */
+  tbody td .host-cell { align-items: flex-end; text-align: right; }
+
+  /* Серверы провайдера: кнопка занимает строку целиком, удобнее тапать. */
+  .server-row { flex-wrap: wrap; }
+  .server-row .btn { width: 100%; }
+
+  input.check { width: 26px; height: 26px; }
+}
+
+/* Подписи к иконок-кнопкам: на телефоне иконка без текста непонятна. */
+.only-mobile { display: none; }
+@media (max-width: 900px) {
+  .only-mobile { display: inline; }
+  .icon-btn.with-label {
+    width: auto; min-width: 48px; padding: 0 16px; gap: 8px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 14px; font-weight: 600;
+  }
+}
+
+.console {
+  background: #060b13; border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 12px; height: 360px; overflow: auto; white-space: pre-wrap;
+  font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; color: #b9c6da;
+}
+
+.auth-wrap {
+  min-height: 100vh; min-height: 100dvh;
+  display: flex; align-items: center; justify-content: center;
+  padding: 20px;
+}
+.auth-card { width: 100%; max-width: 380px; margin-bottom: 0; }
+.auth-title { font-size: 20px; font-weight: 700; margin-bottom: 6px; }
+
+.alert { padding: 11px 15px; border-radius: 12px; margin-bottom: 14px; font-size: 13.5px; }
+.alert.err { background: #331519; border: 1px solid #6b2434; color: #ffc1c1; }
+.alert.ok { background: #10301f; border: 1px solid #1d5c3c; color: #b7f5d0; }
+.alert.info { background: #122340; border: 1px solid #294a7d; color: #bcd6ff; }
+
+.provider { border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; background: #0e1626; }
+.provider-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+
+.settings-group { margin-bottom: 26px; }
+.settings-group h2 { display: flex; align-items: center; gap: 10px; }
+
+
+/* Ход замены IP (чекер → кнопка «Заменить»): ступенчатый прогресс + журнал */
+.console.short { height: auto; max-height: 200px; margin: 8px 0 0; padding: 10px 12px; }
+
+.pipe-card { border-color: #26507f; }
+.pipe-card.done { border-color: #1d5c3c; }
+.pipe-card.error { border-color: #6b2434; }
+
+/* Статус-чип в шапке: точка пульсирует, пока пайп идёт. */
+.pipe-state {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 5px 12px; border-radius: var(--radius-pill);
+  border: 1px solid var(--line); background: #0e1626;
+  font-size: 12.5px; font-weight: 600; white-space: nowrap;
+}
+.pipe-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: 0 0 auto; }
+.pipe-state.running { border-color: #294a7d; color: #bcd6ff; }
+.pipe-state.running .pipe-dot { background: var(--accent); animation: pipe-pulse 1.4s ease-out infinite; }
+.pipe-state.done { border-color: #1d5c3c; color: #b7f5d0; }
+.pipe-state.done .pipe-dot { background: var(--ok); }
+.pipe-state.error { border-color: #6b2434; color: #ffc1c1; }
+.pipe-state.error .pipe-dot { background: var(--err); }
+
+/* Полоса прогресса: ширина едет плавно, блик показывает «живость». */
+.pipe-bar {
+  position: relative; height: 7px; border-radius: var(--radius-pill);
+  background: #0b1320; border: 1px solid var(--line); overflow: hidden;
+}
+.pipe-bar-fill {
+  display: block; height: 100%; width: 0; border-radius: var(--radius-pill);
+  background: linear-gradient(90deg, #2f6fd0, #4c8dff 55%, #63e6be);
+  transition: width .7s cubic-bezier(.22, .61, .36, 1);
+}
+.pipe-bar.done .pipe-bar-fill { background: linear-gradient(90deg, #1d7a4a, var(--ok)); }
+.pipe-bar.error .pipe-bar-fill { background: linear-gradient(90deg, #7a2333, var(--err)); }
+.pipe-bar.running .pipe-bar-fill::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .35), transparent);
+  background-size: 45% 100%; background-repeat: no-repeat;
+  animation: pipe-sheen 1.5s linear infinite;
+}
+.pipe-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0 14px; }
+
+/* Этапы: маркер + текст, вертикальная линия связывает шаги. */
+.pipe { list-style: none; margin: 0; padding: 0; }
+.pipe-item {
+  position: relative; display: grid; grid-template-columns: 32px 1fr;
+  gap: 12px; padding: 7px 0;
+  animation: pipe-in .35s ease-out both;
+}
+.pipe-item::before {
+  content: ""; position: absolute; left: 15px; top: 38px; bottom: -6px;
+  width: 2px; border-radius: 2px; background: var(--line);
+}
+.pipe-item:last-child::before { display: none; }
+.pipe-item.ok::before, .pipe-item.warn::before, .pipe-item.skip::before {
+  background: linear-gradient(#3ee08a, #237a52);
+}
+.pipe-item.error::before { background: #6b2434; }
+
+.pipe-marker {
+  width: 32px; height: 32px; border-radius: 50%;
+  display: grid; place-items: center;
+  border: 1px solid var(--line); background: #0e1626;
+  font-size: 13px; font-weight: 700; color: var(--muted);
+  position: relative; z-index: 1;
+}
+.pipe-item.ok .pipe-marker {
+  border-color: #1d5c3c; background: #10301f; color: #b7f5d0;
+  animation: pipe-pop .3s ease-out;
+}
+.pipe-item.warn .pipe-marker { border-color: #6b5220; background: #2a2110; color: #ffe2a8; }
+.pipe-item.error .pipe-marker { border-color: #6b2434; background: #331519; color: #ffc1c1; }
+.pipe-item.skip .pipe-marker { opacity: .6; }
+.pipe-item.pending .pipe-marker::after {
+  content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--line);
+}
+/* Текущий этап: спиннер + расходящееся кольцо — видно, что работа идёт. */
+.pipe-item.running .pipe-marker {
+  border-color: var(--accent); background: #101d33;
+  animation: pipe-ring 1.8s ease-out infinite;
+}
+.pipe-item.pending { opacity: .55; }
+
+.pipe-spin {
+  width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid rgba(76, 141, 255, .25); border-top-color: var(--accent);
+  animation: pipe-spin .8s linear infinite;
+}
+
+.pipe-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.pipe-line { display: flex; align-items: baseline; gap: 8px; }
+.pipe-name { font-weight: 600; font-size: 13.5px; }
+.pipe-item.ok .pipe-name { color: #b7f5d0; }
+.pipe-item.warn .pipe-name { color: #ffe2a8; }
+.pipe-item.error .pipe-name { color: #ffc1c1; }
+.pipe-item.running .pipe-name { color: #dbe9ff; }
+.pipe-time { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pipe-detail {
+  font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px;
+  color: #b9c6da; word-break: break-word;
+}
+
+/* Журнал: строки тонируются по иконке шага, прокрутка своя. */
+.log-box { margin-top: 14px; }
+.log-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.console.short .log-line { display: block; padding: 1px 0; }
+.console.short .log-line.ok { color: #9ef0c4; }
+.console.short .log-line.warn { color: #ffe2a8; }
+.console.short .log-line.err { color: #ffc1c1; }
+.console.short .log-line.dim { color: #6d7d94; }
+
+@keyframes pipe-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+@keyframes pipe-pop { 0% { transform: scale(.62); } 65% { transform: scale(1.12); } 100% { transform: scale(1); } }
+@keyframes pipe-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(76, 141, 255, .55); }
+  70% { box-shadow: 0 0 0 7px rgba(76, 141, 255, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(76, 141, 255, 0); }
+}
+@keyframes pipe-ring {
+  0% { box-shadow: 0 0 0 0 rgba(76, 141, 255, .45); }
+  70% { box-shadow: 0 0 0 8px rgba(76, 141, 255, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(76, 141, 255, 0); }
+}
+@keyframes pipe-spin { to { transform: rotate(360deg); } }
+@keyframes pipe-sheen {
+  0% { background-position: -45% 0; }
+  100% { background-position: 145% 0; }
+}
+
+/* На телефоне панель не должна дёргаться: шапка компактнее, отступы меньше. */
+@media (max-width: 760px) {
+  .pipe-state { font-size: 12px; padding: 4px 10px; }
+  .pipe-meta { margin-bottom: 10px; }
+  .pipe-item { gap: 10px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pipe-item, .pipe-marker, .pipe-state .pipe-dot, .pipe-spin,
+  .pipe-bar.running .pipe-bar-fill::after {
+    animation: none !important;
+  }
+  .pipe-bar-fill { transition: none; }
+}
+
