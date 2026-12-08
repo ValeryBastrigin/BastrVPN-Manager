@@ -236,6 +236,47 @@ _SPEC: list[dict] = [
      "label": "OneDash: срок аренды, дней", "default": "7"},
     {"key": "onedash_static_ip", "group": "Хостинги", "type": "bool",
      "label": "OneDash: выделенный IP", "default": "true"},
+    {"key": "timeweb_api_key", "group": "Хостинги", "type": "secret",
+     "label": "Timeweb: API-ключ", "default": "",
+     "help": "Timeweb Cloud → «API и Terraform» → токен (JWT). Передаётся заголовком "
+             "Authorization: Bearer и даёт доступ ко всему аккаунту — храните как пароль."},
+    {"key": "timeweb_base_url", "group": "Хостинги", "type": "text",
+     "label": "Timeweb: API base URL",
+     "default": "https://api.timeweb.cloud/api/v1"},
+    {"key": "timeweb_preset_id", "group": "Хостинги", "type": "number",
+     "label": "Timeweb: id тарифа (пресета)", "default": "",
+     "help": "Из GET /presets/servers. Полезные: 6803 — Cloud NL-15 (1 CPU/1 ГБ/15 ГБ NVMe, "
+             "nl-1, 950 ₽/мес ≈ 1.32 ₽/час), 2020-е id — us-4, 2447 — Cloud-15 (ru-1). "
+             "В каталоге цена месячная, но списание у Timeweb почасовое."},
+    {"key": "timeweb_location", "group": "Хостинги", "type": "text",
+     "label": "Timeweb: локация", "default": "nl-1",
+     "help": "nl-1 (Нидерланды), us-4 (США), de-1, ru-1,ru-2,ru-3,ru-4,ru-5, kz-1. "
+             "Локацию задаёт сам тариф — поле нужно панели, чтобы показать цену и "
+             "подсказать тариф той же конфигурации при замене машины."},
+    {"key": "timeweb_os_id", "group": "Хостинги", "type": "number",
+     "label": "Timeweb: id ОС", "default": "99",
+     "help": "Из GET /os/servers: 99 — Ubuntu 24.04, 79 — Ubuntu 22.04, "
+             "95 — Debian 12, 67 — Debian 11."},
+    {"key": "timeweb_bandwidth", "group": "Хостинги", "type": "number",
+     "label": "Timeweb: канал, Мбит/с", "default": "200",
+     "help": "Поле bandwidth у Timeweb обязательно при создании сервера. "
+             "Если оставить пустым — панель возьмёт значение из пресета."},
+    {"key": "timeweb_is_ddos_guard", "group": "Хостинги", "type": "bool",
+     "label": "Timeweb: DDoS-защита (L3/L4)", "default": "false",
+     "help": "Включается только при создании сервера (изменить потом нельзя)."},
+    {"key": "timeweb_delete_extra_ips", "group": "Хостинги", "type": "bool",
+     "label": "Timeweb: снимать лишние IP при смене", "default": "true",
+     "help": "Timeweb не даёт удалить основной адрес: «смена IP» = покупка "
+             "дополнительного IPv4, на который переезжает нода. Лишние адреса прошлых "
+             "ротаций панель снимает, чтобы не платить за них."},
+    {"key": "timeweb_comment", "group": "Хостинги", "type": "text",
+     "label": "Timeweb: комментарий сервера", "default": "BastrVPN",
+     "help": "Виден в кабинете Timeweb Cloud — по нему удобно находить машины панели."},
+    {"key": "timeweb_order_payload", "group": "Хостинги", "type": "textarea",
+     "label": "Timeweb: JSON заказа (резерв)", "default": "",
+     "help": 'Необязательно: поля, которые домешиваются в тело POST /servers. '
+             'Например {"availability_zone":"ams-1","ssh_keys_ids":[123]} — привязка '
+             'SSH-ключа или конкретная зона. Тариф, ОС и канал задаются настройками выше.'},
     # ── Уведомления ─────────────────────────────────────────────────────────
     {"key": "telegram_enabled", "group": "Уведомления", "type": "bool",
      "label": "Отправлять уведомления в Telegram", "default": "false"},

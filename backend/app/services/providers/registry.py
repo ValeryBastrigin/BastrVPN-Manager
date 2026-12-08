@@ -5,11 +5,13 @@ from .aeza import AezaProvider
 from .base import HostProvider, ProviderError
 from .hostes import HostesProvider
 from .onedash import OneDashProvider
+from .timeweb import TimewebProvider
 
 REGISTRY: dict[str, type[HostProvider]] = {
     "aeza": AezaProvider,
     "hostes": HostesProvider,
     "onedash": OneDashProvider,
+    "timeweb": TimewebProvider,
 }
 
 

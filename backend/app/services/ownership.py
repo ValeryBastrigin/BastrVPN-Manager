@@ -165,7 +165,15 @@ def approx_owner(ip: str) -> dict | None:
     return _servers_cache["by_net"].get(net) if net else None
 
 
-def _owner_from_node(node: ServerNode) -> dict:
+def _owner_from_node(node: ServerNode) -> dict | None:
+    """Хостинг из ноды панели — или None, если нода его не знает.
+
+    Ноды без провайдера (ручной деплой по IP, остатки неудачных прогонов с
+    именем `node-<ip>`) не должны затенять списки хостеров: иначе адрес
+    помечается «не найден у провайдеров», хотя он есть в API Aeza/OneDash.
+    """
+    if not node.provider:
+        return None
     label = REGISTRY[node.provider].label if node.provider in REGISTRY else node.provider
     return {
         "provider": node.provider,
@@ -180,7 +188,15 @@ async def enrich(db: Session, settings: dict, rows: list[dict]) -> list[dict]:
     if not rows:
         return rows
 
-    nodes = {node.ip: node for node in db.exec(select(ServerNode)).all() if node.ip}
+    nodes: dict[str, ServerNode] = {}
+    for node in db.exec(select(ServerNode)).all():
+        if not node.ip:
+            continue
+        current = nodes.get(node.ip)
+        # Дубли по адресу (повторный деплой оставляет `node-<ip>` рядом с
+        # нормальной нодой): предпочитаем запись, которая знает хостера.
+        if current is None or (not current.provider and node.provider):
+            nodes[node.ip] = node
 
     resolved: dict[str, list[str]] = {}
     lookups: list[str] = []
@@ -196,8 +212,11 @@ async def enrich(db: Session, settings: dict, rows: list[dict]) -> list[dict]:
         for name, ips in zip(lookups, found):
             resolved[name] = ips
 
+    # Списки хостеров нужны и для нод без провайдера: как раз они чаще всего
+    # «потеряны» после ручного деплоя, хотя адрес есть в API провайдера.
     unknown = {
-        ip for ips in resolved.values() for ip in ips if ip not in nodes
+        ip for ips in resolved.values() for ip in ips
+        if (node := nodes.get(ip)) is None or not node.provider
     }
     registry = await provider_servers(settings) if unknown else {}
 
@@ -209,26 +228,27 @@ async def enrich(db: Session, settings: dict, rows: list[dict]) -> list[dict]:
 
         if address in nodes:
             owner = _owner_from_node(nodes[address])
-        else:
+        if owner is None:
             for ip in ips:
-                if ip in nodes:
-                    owner = _owner_from_node(nodes[ip])
+                node = nodes.get(ip)
+                owner = _owner_from_node(node) if node else None
+                if owner is not None:
                     break
                 if ip in registry:
                     owner = registry[ip]
                     break
-            if owner is None:
-                # Точного совпадения нет — пробуем подсеть (почасовые Hostes,
-                # машины из другого аккаунта). В UI это «≈».
-                for ip in ips:
-                    guess = approx_owner(ip)
-                    if guess:
-                        # Сервер из этой подсети — не тот же самый: id и имя
-                        # не подставляем, иначе их скопируют в ротацию.
-                        owner = {**guess, "provider_server_id": "", "provider_server_name": ""}
-                        approx = True
-                        row["provider_net"] = net24(ip)
-                        break
+        if owner is None:
+            # Точного совпадения нет — пробуем подсеть (почасовые Hostes,
+            # машины из другого аккаунта). В UI это «≈».
+            for ip in ips:
+                guess = approx_owner(ip)
+                if guess:
+                    # Сервер из этой подсети — не тот же самый: id и имя
+                    # не подставляем, иначе их скопируют в ротацию.
+                    owner = {**guess, "provider_server_id": "", "provider_server_name": ""}
+                    approx = True
+                    row["provider_net"] = net24(ip)
+                    break
 
         row["resolved_ip"] = ips[0] if ips else ""
         row["provider"] = owner.get("provider", "") if owner else ""
