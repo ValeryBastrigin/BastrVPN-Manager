@@ -325,7 +325,7 @@ async def _pipeline(job: ReplaceJob, db: Session, settings: dict) -> None:
         new_ip = await _recreate(job, db, settings, node, old_ip, provider)
     else:
         result = await rotation.execute(node.provider, node.provider_server_id,
-                                        db, settings, job.strategy)
+                                        db, settings, job.strategy, notify=False)
         new_ip = str(result.get("new_ip") or "")
         job.new_ip = new_ip
         if not new_ip or new_ip == old_ip:

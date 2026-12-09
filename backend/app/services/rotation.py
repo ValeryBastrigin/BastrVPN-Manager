@@ -290,7 +290,12 @@ def guard_report(db: Session) -> dict:
 
 
 async def execute(provider_key: str, server_id: str, db: Session, settings: dict,
-                  strategy: str | None = None) -> dict:
+                  strategy: str | None = None, notify: bool = True) -> dict:
+    """Смена IP / пересоздание сервера.
+
+    `notify=False` — вызов из пайпа «Заменить»: он пишет одно сводное событие
+    с причиной и шагами, дубль в ленте не нужен.
+    """
     provider = get_provider(provider_key, settings)
     # Провайдер, который не умеет менять адрес живой машине (Aeza), идёт
     # пересозданием: иначе пайп упадёт на «IP не изменился». Timeweb умеет —
@@ -339,12 +344,13 @@ async def execute(provider_key: str, server_id: str, db: Session, settings: dict
                         log.warning("хосты Marzban не перевешены: %s", exc)
             _finish_log(db, entry, "done", new_ip,
                         f"change_ip: {result}; хосты: {hosts or '—'}")
-            _record(db, severity="ok",
-                    title=f"Ротация: IP сменён {old_ip} → {new_ip or '—'}",
-                    body=f"{provider.label} #{server_id} · хостов обновлено: {len(hosts)}",
-                    address=old_ip, provider=provider_key, server_id=str(server_id),
-                    extra={"old_ip": old_ip, "new_ip": new_ip, "hosts": hosts,
-                           "strategy": "change_ip"})
+            if notify:
+                _record(db, severity="ok",
+                        title=f"Ротация: IP сменён {old_ip} → {new_ip or '—'}",
+                        body=f"{provider.label} #{server_id} · хостов обновлено: {len(hosts)}",
+                        address=old_ip, provider=provider_key, server_id=str(server_id),
+                        extra={"old_ip": old_ip, "new_ip": new_ip, "hosts": hosts,
+                               "strategy": "change_ip"})
             await telegram.notify(
                 settings,
                 f"🔄 <b>Ротация (смена IP)</b>\n{provider.label} #{server_id}\n"
@@ -382,11 +388,12 @@ async def execute(provider_key: str, server_id: str, db: Session, settings: dict
         await provider.delete_server(server_id)
         created = await provider.create_server(config) if config else await provider.create_server()
         _finish_log(db, entry, "done", "", f"recreate: {created}; quote: {quote}")
-        _record(db, severity="ok",
-                title=f"Ротация: сервер #{server_id} пересоздан",
-                body=f"{provider.label} · новый сервер: {created}",
-                address=old_ip, provider=provider_key, server_id=str(server_id),
-                extra={"old_ip": old_ip, "created": created, "strategy": "recreate"})
+        if notify:
+            _record(db, severity="ok",
+                    title=f"Ротация: сервер #{server_id} пересоздан",
+                    body=f"{provider.label} · новый сервер: {created}",
+                    address=old_ip, provider=provider_key, server_id=str(server_id),
+                    extra={"old_ip": old_ip, "created": created, "strategy": "recreate"})
         await telegram.notify(
             settings,
             f"🔄 <b>Ротация (пересоздание)</b>\n{provider.label} #{server_id} удалён\n"
@@ -396,11 +403,12 @@ async def execute(provider_key: str, server_id: str, db: Session, settings: dict
                 "created": created, "next": "разверните ноду через модуль «Автонода»"}
     except Exception as exc:
         _finish_log(db, entry, "error", "", f"{type(exc).__name__}: {exc}")
-        _record(db, severity="err",
-                title=f"Ротация не удалась: {provider.label} #{server_id}",
-                body=f"{type(exc).__name__}: {exc}",
-                address=old_ip, provider=provider_key, server_id=str(server_id),
-                extra={"old_ip": old_ip, "strategy": strategy})
+        if notify:
+            _record(db, severity="err",
+                    title=f"Ротация не удалась: {provider.label} #{server_id}",
+                    body=f"{type(exc).__name__}: {exc}",
+                    address=old_ip, provider=provider_key, server_id=str(server_id),
+                    extra={"old_ip": old_ip, "strategy": strategy})
         await telegram.notify(
             settings, f"⚠️ <b>Ротация не удалась</b>\n{provider.label} #{server_id}\n{exc}"
         )
