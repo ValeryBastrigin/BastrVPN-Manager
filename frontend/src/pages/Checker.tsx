@@ -162,6 +162,32 @@ function hostDetail(result: Result) {
 // удаляется — там «Заменить» меняет только адрес.
 const RECREATE_PROVIDERS = ["aeza", "hostes"];
 
+// Ключ для свитчей «нода активна»: состояние живёт в браузере, пока бэкенд не
+// научился его принимать (следующий шаг — исключение из ротации и подписки).
+const ENABLED_KEY = "checker.enabled";
+
+// Компактный тумблер в стиле Termius: узкая «дорожка» + бегунок, состояние
+// читается по цвету и положению, без текста внутри.
+function NodeSwitch({ checked, onChange, hint }: {
+  checked: boolean;
+  onChange: (value: boolean) => void;
+  hint?: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      className={`switch${checked ? " on" : ""}`}
+      title={hint || (checked ? "Включена" : "Выключена")}
+      onClick={() => onChange(!checked)}
+    >
+      <span className="switch-knob" />
+    </button>
+  );
+}
+
+
 function needsRecreate(result: Result) {
   return RECREATE_PROVIDERS.includes(result.provider || "") && !result.provider_approx;
 }
@@ -265,6 +291,41 @@ export default function Checker() {
   const [probes, setProbes] = useState<Record<string, ProbeItem>>({});
   const [probing, setProbing] = useState(false);
   const [probingRow, setProbingRow] = useState("");
+  // Свитч «нода активна»: пока это метка только в интерфейсе (бэкенд её не
+  // читает) — определяем вид и место, поведение включим вместе с ротацией.
+  const [enabled, setEnabled] = useState<Record<string, boolean>>({});
+  // Раскрытые карточки на телефоне: по умолчанию строка свёрнута до одной-двух
+  // линий, детали открываются тапом по шеврону.
+  const [opened, setOpened] = useState<string[]>([]);
+
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(ENABLED_KEY) || "{}");
+      if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+        setEnabled(saved as Record<string, boolean>);
+      }
+    } catch {
+      // повреждённое значение в localStorage не должно ломать страницу
+    }
+  }, []);
+
+  function toggleEnabled(address: string, value: boolean) {
+    setEnabled((prev) => {
+      const next = { ...prev, [address]: value };
+      try {
+        localStorage.setItem(ENABLED_KEY, JSON.stringify(next));
+      } catch {
+        // приватный режим браузера — живём без сохранения
+      }
+      return next;
+    });
+  }
+
+  function toggleOpen(address: string) {
+    setOpened((prev) => (prev.includes(address)
+      ? prev.filter((item) => item !== address)
+      : [...prev, address]));
+  }
 
   useEffect(() => {
     void init();
@@ -410,24 +471,11 @@ export default function Checker() {
     }
   }
 
-  async function saveLink() {
-    try {
-      await api.saveSettings({ sub_link: link.trim() });
-      setNote("Ссылка сохранена — по ней работает автопинг.");
-      if (link.trim()) await refreshSub(true, link.trim());
-    } catch (err: any) {
-      setError(err.message);
-    }
-  }
-
   async function run() {
     setBusy(true);
     setError("");
     setNote("");
     try {
-      if (link.trim()) {
-        await api.saveSettings({ sub_link: link.trim() });
-      }
       const res = await api.runChecks();
       setData(res as any);
       setNote(
@@ -441,16 +489,6 @@ export default function Checker() {
       setError(err.message);
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function mark(result: Result, verdict: string) {
-    try {
-      await api.mark(result.address, verdict, "из панели");
-      const res = await api.checkResults();
-      setData(res as any);
-    } catch (err: any) {
-      setError(err.message);
     }
   }
 
@@ -610,12 +648,172 @@ export default function Checker() {
       : panel.job.status === "done" ? "done" as const : "error" as const,
   }));
 
+  // Кнопка «Детекция РФ» для строки таблицы и для мобильной карточки: иконка
+  // земного шара, пока идёт замер — спиннер.
+  function probeButton(result: Result) {
+    return (
+      <button
+        className="icon-btn"
+        onClick={() => probeOne(result)}
+        disabled={probing || !!probingRow}
+        title={`Детекция РФ: проверить ${result.address} с узлов в Москве/СПб`
+          + "\nGlobalping (основной) + check-host (подтверждение)"}
+        aria-label="Детекция РФ"
+      >
+        {probingRow === result.address ? (
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+               stroke="currentColor" strokeWidth="2" strokeLinecap="round"
+               className="spin">
+            <path d="M21 12a9 9 0 1 1-3.5-7.1" />
+          </svg>
+        ) : (
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+               stroke="currentColor" strokeWidth="2" strokeLinecap="round"
+               strokeLinejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M3 12h18" />
+            <path d="M12 3c2.5 2.6 3.8 5.6 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z" />
+          </svg>
+        )}
+      </button>
+    );
+  }
+
+  // Подсказка к «Заменить»: зависит от того, меняет хостер адрес живой машины
+  // или пересоздаёт её, и от предполётных ограничений ротации.
+  function replaceHint(result: Result, block: string) {
+    if (block) return `Заменить пока нельзя: ${block}`;
+    if (needsRecreate(result)) {
+      return `${result.provider_label || result.provider}: удалить машину и `
+        + "заказать новую с чистым IP, развернуть ноду (платно, 10–25 минут)";
+    }
+    return "Заменить IP: провайдер → DNS → Marzban → проверка туннеля";
+  }
+
+  function replaceButton(result: Result, block: string) {
+    return (
+      <button
+        className="btn ghost sm"
+        onClick={() => replaceIp(result)}
+        disabled={!!block || rowBusy(result.address)}
+        title={replaceHint(result, block)}
+      >
+        {rowBusy(result.address) ? "Меняю…" : "Заменить"}
+      </button>
+    );
+  }
+
+  // Ячейка «РФ»: «2/2» бейджем + города, откуда смотрели.
+  function rfCell(probe: ProbeItem | undefined) {
+    if (!probe) return <span className="muted">—</span>;
+    return (
+      <span className="rf-cell">
+        <span className={`badge ${RF_BADGE[probe.verdict] || "info"}`}>
+          {rfCellText(probe)}
+        </span>
+        <span className="muted small rf-city">
+          {probe.tcp?.locations || probe.http?.locations || ""}
+        </span>
+      </span>
+    );
+  }
+
+  // Карточка ноды на телефоне: свёрнутая — адрес, IP и свитч в одной строке,
+  // ниже полоска «2/2 · РФ · Заменить · пинг»; детали открываются шевроном.
+  function renderCard(result: Result, block: string) {
+    const probe = probes[result.address];
+    const isOn = enabled[result.address] !== false;
+    const open = opened.includes(result.address);
+    const state = result.status === "ok" ? "ok" : result.status === "degraded" ? "warn" : "err";
+    return (
+      <article
+        key={result.address}
+        className={`node-card${open ? " open" : ""}${isOn ? "" : " off"}`}
+      >
+        <div className="node-main">
+          <button
+            className="node-chevron"
+            onClick={() => toggleOpen(result.address)}
+            aria-expanded={open}
+            aria-label={open ? "Свернуть подробности" : "Показать подробности"}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+                 stroke="currentColor" strokeWidth="2.4" strokeLinecap="round"
+                 strokeLinejoin="round">
+              <path d="M9 6l6 6-6 6" />
+            </svg>
+          </button>
+          <div className="node-id">
+            <span className="node-addr">
+              <span
+                className={`node-state ${state}`}
+                title={`status: ${result.status}`}
+              />
+              {result.address}
+            </span>
+            {result.resolved_ip && result.resolved_ip !== result.address && (
+              <span className="node-ip mono">{result.resolved_ip}</span>
+            )}
+          </div>
+          <NodeSwitch
+            checked={isOn}
+            onChange={(value) => toggleEnabled(result.address, value)}
+            hint={isOn
+              ? "Нода активна: пока это метка в панели — ротация её не учитывает"
+              : "Нода выключена: пока это метка в панели — ротация её не учитывает"}
+          />
+        </div>
+        <div className="node-tools">
+          {probe
+            ? (
+              <span className={`badge ${RF_BADGE[probe.verdict] || "info"}`}>
+                {rfCellText(probe)}
+              </span>
+            )
+            : (
+              <span className="badge info" title="Детекция РФ ещё не запускалась">
+                —
+              </span>
+            )}
+          {probeButton(result)}
+          {replaceButton(result, block)}
+          <span className="spacer" />
+          <span className="node-stat">
+            {result.latency_ms != null ? `${Math.round(result.latency_ms)} мс` : "—"}
+          </span>
+        </div>
+        {open && (
+          <dl className="node-details">
+            <div><dt>Хостинг</dt><dd>{hostLabel(result)}</dd></div>
+            <div><dt>Статус</dt><dd>{statusBadge(result.status)}</dd></div>
+            <div><dt>Jitter</dt><dd>
+              {result.jitter_ms != null ? `${Math.round(result.jitter_ms)} мс` : "—"}
+            </dd></div>
+            <div><dt>Потери</dt><dd>
+              {result.loss_pct != null ? `${result.loss_pct}%` : "—"}
+            </dd></div>
+            <div className="full"><dt>Локация</dt><dd>{result.remark || "—"}</dd></div>
+            <div className="full"><dt>Детекция РФ</dt><dd>{rfCell(probe)}</dd></div>
+            {result.detail && (
+              <div className="full"><dt>Причина</dt><dd>{result.detail}</dd></div>
+            )}
+          </dl>
+        )}
+      </article>
+    );
+  }
+
   return (
     <div>
       <h1>IP-чекер</h1>
       <p className="subtitle">
         Подписка Marzban → список IP. Один IP — одна строка: транспорты проверяются
-        по очереди, выигрывает первый ответивший, поэтому дублей нет.
+        по очереди, выигрывает первый ответивший, поэтому дублей нет.{" "}
+        {!link.trim() && (
+          <span className="muted">
+            Ссылка на подписку задаётся в «Настройках» → IP-чекер.
+          </span>
+        )}
       </p>
 
       {error && <div className="alert err">{error}</div>}
@@ -642,26 +840,20 @@ export default function Checker() {
       )}
 
       <div className="card">
-        <div className="field">
-          <label>Ссылка на подписку</label>
-          <input
-            placeholder="https://panel.example.com/sub/TOKEN"
-            value={link}
-            onChange={(e) => setLink(e.target.value)}
-          />
-          <span className="help">Подписка парсится на бэкенде; сами конфиги в лог не пишутся.</span>
-        </div>
-        <div className="row" style={{ marginTop: 14 }}>
-          <button className="btn" onClick={saveLink} disabled={!link.trim()}>Сохранить ссылку</button>
-          <span className="spacer" />
-          <span className="muted small">проверка и обновление — кнопками в шапке «Результатов»</span>
-        </div>
-      </div>
-
-      <div className="card">
         <div className="card-head">
           <h2 style={{ margin: 0 }}>Результаты</h2>
           <div className="row" style={{ gap: 8 }}>
+            {rows.length > 0 && (() => {
+              const on = rows.filter((row) => enabled[row.address] !== false).length;
+              return (
+                <span
+                  className={`badge${on === rows.length ? " ok" : " warn"}`}
+                  title="Сколько нод включено свитчем (метка в панели)"
+                >
+                  вкл {on}/{rows.length}
+                </span>
+              );
+            })()}
             {limits && limits.daily_limit > 0 && (
               <span
                 className={`badge ${limits.exhausted ? "err" : "info"}`}
@@ -729,12 +921,25 @@ export default function Checker() {
             </button>
           </div>
         </div>
-        {!rows.length && <p className="muted small">Проверок ещё не было.</p>}
+        {!rows.length && (
+          <p className="muted small">
+            Проверок ещё не было. Ссылка на подписку задаётся в «Настройках» → IP-чекер.
+          </p>
+        )}
+        {/* Телефон: компактные строки-карточки вместо широкой таблицы. */}
         {rows.length > 0 && (
-          <div className="table-wrap">
+          <div className="node-list only-phone">
+            {rows.map((result) => renderCard(result, rotationBlock(limits, result)))}
+          </div>
+        )}
+        {rows.length > 0 && (
+          <div className="table-wrap only-desktop">
             <table>
             <thead>
               <tr>
+                <th title="Свитч активности ноды: пока это метка в панели, ротация её не учитывает">
+                  Вкл
+                </th>
                 <th>IP</th>
                 <th title="Хостинг определён по спискам серверов провайдеров: Aeza, Hostes, OneDash">
                   Хостинг
@@ -751,7 +956,17 @@ export default function Checker() {
               {rows.map((result) => {
                 const block = rotationBlock(limits, result);
                 return (
-                <tr key={result.address}>
+                <tr
+                  key={result.address}
+                  className={enabled[result.address] === false ? "row-off" : undefined}
+                >
+                  <td className="switch-cell" data-label="Вкл">
+                    <NodeSwitch
+                      checked={enabled[result.address] !== false}
+                      onChange={(value) => toggleEnabled(result.address, value)}
+                      hint="Активность ноды: пока метка в панели — ротация её не учитывает"
+                    />
+                  </td>
                   <td
                     className="mono"
                     data-label="IP"
@@ -784,19 +999,7 @@ export default function Checker() {
                     )}
                   </td>
                   <td data-label="РФ" title={rfHint(probes[result.address])}>
-                    {(() => {
-                      const probe = probes[result.address];
-                      if (!probe) return <span className="muted">—</span>;
-                      return (
-                        <span className="rf-cell">
-                          <span className={`badge ${RF_BADGE[probe.verdict] || "info"}`}>
-                            {rfCellText(probe)}
-                          </span>
-                          <span className="muted small rf-city">{probe.tcp?.locations
-                            || probe.http?.locations || ""}</span>
-                        </span>
-                      );
-                    })()}
+                    {rfCell(probes[result.address])}
                   </td>
                   <td data-label="Пинг">
                     {result.latency_ms != null ? `${Math.round(result.latency_ms)} мс` : "—"}
@@ -816,50 +1019,8 @@ export default function Checker() {
                   </td>
                   <td className="actions" data-label="Действия">
                     <div className="row" style={{ gap: 4 }}>
-                      <button
-                        className="icon-btn"
-                        onClick={() => probeOne(result)}
-                        disabled={probing || !!probingRow}
-                        title={`Детекция РФ: проверить ${result.address} с узлов в Москве/СПб`
-                          + "\nGlobalping (основной) + check-host (подтверждение)"}
-                        aria-label="Детекция РФ"
-                      >
-                        {probingRow === result.address ? (
-                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-                               stroke="currentColor" strokeWidth="2" strokeLinecap="round"
-                               className="spin">
-                            <path d="M21 12a9 9 0 1 1-3.5-7.1" />
-                          </svg>
-                        ) : (
-                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-                               stroke="currentColor" strokeWidth="2" strokeLinecap="round"
-                               strokeLinejoin="round">
-                            <circle cx="12" cy="12" r="9" />
-                            <path d="M3 12h18" />
-                            <path d="M12 3c2.5 2.6 3.8 5.6 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z" />
-                          </svg>
-                        )}
-                      </button>
-                      <button
-                        className="btn ghost sm"
-                        onClick={() => replaceIp(result)}
-                        disabled={!!block || rowBusy(result.address)}
-                        title={block
-                          ? `Заменить пока нельзя: ${block}`
-                          : needsRecreate(result)
-                            ? `${result.provider_label || result.provider}: удалить машину и `
-                              + "заказать новую с чистым IP, развернуть ноду "
-                              + "(платно, 10–25 минут)"
-                            : "Заменить IP: провайдер → DNS → Marzban → проверка туннеля"}
-                      >
-                        {rowBusy(result.address) ? "Меняю…" : "Заменить"}
-                      </button>
-                      <button className="btn ghost sm" onClick={() => mark(result, "blocked_by_rkn")}>
-                        блок
-                      </button>
-                      <button className="btn ghost sm" onClick={() => mark(result, "ok")}>
-                        ок
-                      </button>
+                      {probeButton(result)}
+                      {replaceButton(result, block)}
                     </div>
                   </td>
                 </tr>

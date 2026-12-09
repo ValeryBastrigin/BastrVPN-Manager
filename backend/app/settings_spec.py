@@ -102,7 +102,8 @@ _SPEC: list[dict] = [
     # ── IP-чекер ────────────────────────────────────────────────────────────
     {"key": "sub_link", "group": "IP-чекер", "type": "text",
      "label": "Ссылка на подписку Marzban", "default": "",
-     "help": "Например https://panel.example.com/sub/TOKEN"},
+     "help": "Например https://panel.example.com/sub/TOKEN. По этой ссылке работают «Пинг» и "
+             "«Обновить» в IP-чекере — на самой странице она больше не показывается."},
     {"key": "ping_interval_minutes", "group": "IP-чекер", "type": "number",
      "label": "Интервал проверки, минут", "default": "5"},
     {"key": "ping_timeout_seconds", "group": "IP-чекер", "type": "number",

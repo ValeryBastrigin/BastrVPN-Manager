@@ -215,52 +215,76 @@ export default function AutoNode() {
             />
           </div>
         </div>
-        <div className="field" style={{ marginTop: 16 }}>
-          <label>Команда установки (выполняется на ноде)</label>
-          <textarea
-            rows={3}
-            value={command}
-            onChange={(e) => {
-              setCommand(e.target.value);
-              setCommandNote("");
-            }}
-          />
-          <div className="row" style={{ marginTop: 8 }}>
-            <button
-              className="btn ghost sm"
-              type="button"
-              onClick={saveCommand}
-              disabled={savingCommand || busy}
-              title="Запомнить команду в настройках панели (Автонода → Команда развёртывания)"
-            >
-              {savingCommand ? "Сохраняю…" : "Сохранить команду"}
-            </button>
-            <button
-              className="btn ghost sm"
-              type="button"
-              disabled={savingCommand || busy}
-              onClick={() => {
-                setCommand(DEFAULT_COMMAND);
-                setCommandNote("вернул стандартную — нажмите «Сохранить команду», чтобы запомнить");
+        <details className="fold">
+          <summary>
+            <span className="fold-title">Команда установки</span>
+            <span className="fold-hint">
+              {command.trim() === savedCommand
+                ? "сохранена"
+                : "есть несохранённые изменения"}
+              {" · "}{command.trim().length} симв.
+            </span>
+          </summary>
+          <div className="fold-body">
+            <label className="fold-label" htmlFor="deploy-command">
+              Команда установки (выполняется на ноде)
+            </label>
+            <textarea
+              id="deploy-command"
+              rows={3}
+              value={command}
+              onChange={(e) => {
+                setCommand(e.target.value);
+                setCommandNote("");
               }}
-            >
-              Сбросить
-            </button>
-            {commandNote && <span className="muted small">{commandNote}</span>}
-            {!commandNote && command.trim() !== savedCommand && (
-              <span className="muted small">есть несохранённые изменения</span>
-            )}
+            />
+            <div className="row" style={{ marginTop: 8 }}>
+              <button
+                className="btn ghost sm"
+                type="button"
+                onClick={saveCommand}
+                disabled={savingCommand || busy}
+                title="Запомнить команду в настройках панели (Автонода → Команда развёртывания)"
+              >
+                {savingCommand ? "Сохраняю…" : "Сохранить команду"}
+              </button>
+              <button
+                className="btn ghost sm"
+                type="button"
+                disabled={savingCommand || busy}
+                onClick={() => {
+                  setCommand(DEFAULT_COMMAND);
+                  setCommandNote("вернул стандартную — нажмите «Сохранить команду», чтобы запомнить");
+                }}
+              >
+                Сбросить
+              </button>
+              {commandNote && <span className="muted small">{commandNote}</span>}
+            </div>
           </div>
-        </div>
-        <div className="field" style={{ marginTop: 12 }}>
-          <label>Сертификат панели (вставляется на вопрос установщика)</label>
-          <textarea
-            className="tall"
-            placeholder="-----BEGIN CERTIFICATE-----"
-            value={certificate}
-            onChange={(e) => setCertificate(e.target.value)}
-          />
-        </div>
+        </details>
+        <details className="fold">
+          <summary>
+            <span className="fold-title">Сертификат панели</span>
+            <span className="fold-hint">
+              {certificate.trim()
+                ? `задан · ${certificate.trim().length} симв.`
+                : "не задан — установщик спросит сертификат"}
+            </span>
+          </summary>
+          <div className="fold-body">
+            <label className="fold-label" htmlFor="deploy-certificate">
+              Сертификат панели (вставляется на вопрос установщика)
+            </label>
+            <textarea
+              id="deploy-certificate"
+              className="tall"
+              placeholder="-----BEGIN CERTIFICATE-----"
+              value={certificate}
+              onChange={(e) => setCertificate(e.target.value)}
+            />
+          </div>
+        </details>
         <div className="row" style={{ marginTop: 16 }}>
           <button className="btn primary" type="submit" disabled={busy}>
             {busy ? "Разворачиваю…" : "Развернуть"}
