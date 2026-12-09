@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type ReplaceJob, type ReplaceStep, type RotationLimits } from "../api";
+import { api, type ProbeItem, type ReplaceJob, type ReplaceStep, type RotationLimits } from "../api";
 import ReplacePanel from "../components/ReplacePanel";
 
 type Result = {
@@ -44,8 +44,52 @@ const VERDICT: Record<string, string> = {
   local_issue: "локальная помеха",
   blocked_by_rkn: "заблокирован (РКН)",
   manual: "ручная отметка",
-  disabled: "второй уровень выключен",
 };
+
+// Вердикт детекции из РФ. Отдельно от VERDICT: туннель может быть жив, а
+// нода для российских клиентов уже недоступна — это разные утверждения.
+const RF_VERDICT: Record<string, string> = {
+  available: "доступна",
+  suspected_block: "похоже на блок",
+  down: "недоступна",
+  unknown: "нет данных",
+};
+
+const RF_BADGE: Record<string, string> = {
+  available: "ok",
+  suspected_block: "warn",
+  down: "err",
+  unknown: "info",
+};
+
+function rfCellText(probe: ProbeItem | undefined) {
+  if (!probe) return "—";
+  const tcp = probe.tcp;
+  if (tcp && tcp.total) return `${tcp.ok}/${tcp.total}`;
+  const http = probe.http;
+  if (http && http.total) return `${http.ok}/${http.total}`;
+  return RF_VERDICT[probe.verdict] || probe.verdict;
+}
+
+// Подсказка по строке «РФ»: чьими глазами смотрели и что именно ответило.
+function rfHint(probe: ProbeItem | undefined) {
+  if (!probe) return "детекция РФ ещё не запускалась — кнопка «РФ» в строке";
+  const parts: string[] = [];
+  if (probe.checked_at) parts.push(`замер ${fmtTime(probe.checked_at)}`);
+  for (const kind of ["tcp", "http"] as const) {
+    const answer = probe[kind];
+    if (!answer) continue;
+    parts.push(
+      `${kind === "tcp" ? "TCP" : "TLS"}: ${answer.ok}/${answer.total}`
+        + ` (${answer.source}${answer.latency_ms != null
+          ? `, ${Math.round(answer.latency_ms)} мс` : ""})`
+        + `${answer.locations ? ` · ${answer.locations}` : ""}`
+        + `${answer.detail ? ` · ${answer.detail}` : ""}`,
+    );
+  }
+  if (probe.reason) parts.push(probe.reason);
+  return parts.join("\n");
+}
 
 // Порядок для схлопывания старых прогонов, где на IP приходилось по строке
 // на каждый транспорт: у адреса остаётся лучший результат.
@@ -217,6 +261,10 @@ export default function Checker() {
   const [runningHidden, setRunningHidden] = useState<string[]>([]);
   // Предполётные ограничения: дневной лимит и cooldown по серверам.
   const [limits, setLimits] = useState<RotationLimits | null>(null);
+  // Детекция РФ: последний замер по каждому адресу + идущие ручные прогоны.
+  const [probes, setProbes] = useState<Record<string, ProbeItem>>({});
+  const [probing, setProbing] = useState(false);
+  const [probingRow, setProbingRow] = useState("");
 
   useEffect(() => {
     void init();
@@ -224,6 +272,7 @@ export default function Checker() {
 
   async function init() {
     void loadLimits();
+    void loadProbes();
     try {
       const { fields } = await api.settings();
       const saved = fields.find((item) => item.key === "sub_link")?.value || "";
@@ -270,6 +319,68 @@ export default function Checker() {
       setLimits(await api.rotationLimits());
     } catch {
       // эндпоинт недоступен (старая панель) — не блокируем кнопки
+    }
+  }
+
+  async function loadProbes() {
+    try {
+      const res = await api.probeResults();
+      const map: Record<string, ProbeItem> = {};
+      for (const item of res.items || []) map[item.address] = item;
+      setProbes(map);
+    } catch {
+      // детекция ещё не запускалась или выключена — колонка покажет «—»
+    }
+  }
+
+  // Детекция из РФ: кнопка в шапке — вся подписка, кнопка в строке — один адрес.
+  async function probeAll() {
+    if (probing || probingRow) return;
+    setProbing(true);
+    setError("");
+    setNote("Детекция РФ: опрашиваю узлы в Москве и Санкт-Петербурге…");
+    try {
+      const res = await api.runProbe("");
+      if (res.skipped) {
+        setNote(`Детекция РФ: ${res.skipped}`);
+      } else {
+        const blocked = (res.items || []).filter((item) => item.verdict !== "available");
+        setNote(`Детекция РФ: ${res.count ?? (res.items || []).length} адрес(ов)`
+          + (blocked.length
+            ? ` — проблемы: ${blocked.map((item) => `${item.address} (${RF_VERDICT[item.verdict] || item.verdict})`).join(", ")}`
+            : " — все адреса видны из РФ"));
+      }
+      await loadProbes();
+    } catch (err: any) {
+      setError(`Детекция РФ: ${err.message}`);
+      setNote("");
+    } finally {
+      setProbing(false);
+    }
+  }
+
+  async function probeOne(result: Result) {
+    const target = result.address;
+    if (probing || probingRow) return;
+    setProbingRow(target);
+    setNote(`Детекция РФ для ${target}: спрашиваю узлы в РФ…`);
+    try {
+      const res = await api.runProbe(target);
+      const item = (res.items || []).find((row) => row.address === target);
+      if (item) {
+        setProbes((prev) => ({ ...prev, [target]: {
+          ...item, checked_at: res.created_at || prev[target]?.checked_at,
+        } }));
+        setNote(`Детекция РФ ${target}: ${RF_VERDICT[item.verdict] || item.verdict}`
+          + `${item.reason ? ` — ${item.reason}` : ""}`);
+      } else {
+        setNote(`Детекция РФ ${target}: ${res.skipped || "источники не ответили"}`);
+      }
+    } catch (err: any) {
+      setError(`Детекция РФ ${target}: ${err.message}`);
+      setNote("");
+    } finally {
+      setProbingRow("");
     }
   }
 
@@ -325,20 +436,11 @@ export default function Checker() {
           : "Режим TCP: xray не найден — проверка прямая, менее точная."
       );
       void refreshSub(true);
+      void loadProbes();
     } catch (err: any) {
       setError(err.message);
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function reputation(result: Result) {
-    setNote("Спрашиваю NeuroCat (лимит ~5 проверок в час)…");
-    try {
-      const res: any = await api.reputation(result.address, result.port);
-      setNote(`NeuroCat: ${VERDICT[res.verdict] || res.verdict} — ${res.detail || ""}`);
-    } catch (err: any) {
-      setNote(`NeuroCat: ${err.message}`);
     }
   }
 
@@ -598,6 +700,22 @@ export default function Checker() {
               <span className="only-mobile">Обновить</span>
             </button>
             <button
+              className={`icon-btn with-label${probing ? " spin" : ""}`}
+              onClick={probeAll}
+              disabled={probing || !!probingRow || !rows.length}
+              title="Детекция РФ: замереть все адреса с узлов в Москве и СПб (Globalping, резерв — check-host)"
+              aria-label="Детекция РФ"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+                   stroke="currentColor" strokeWidth="2" strokeLinecap="round"
+                   strokeLinejoin="round">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M3 12h18" />
+                <path d="M12 3c2.5 2.6 3.8 5.6 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z" />
+              </svg>
+              <span className="only-mobile">{probing ? "Смотрю из РФ…" : "РФ"}</span>
+            </button>
+            <button
               className="icon-btn accent with-label"
               onClick={run}
               disabled={busy || !link.trim()}
@@ -621,7 +739,11 @@ export default function Checker() {
                 <th title="Хостинг определён по спискам серверов провайдеров: Aeza, Hostes, OneDash">
                   Хостинг
                 </th>
-                <th>Статус</th><th>Пинг</th><th>Локация / remark</th>
+                <th>Статус</th>
+                <th title="Детекция РФ: видно ли адрес с узлов в Москве и Санкт-Петербурге (Globalping + check-host)">
+                  РФ
+                </th>
+                <th>Пинг</th><th>Локация / remark</th>
                 <th>Jitter</th><th>Потери</th><th>Причина</th><th>Действия</th>
               </tr>
             </thead>
@@ -661,6 +783,21 @@ export default function Checker() {
                       </span>
                     )}
                   </td>
+                  <td data-label="РФ" title={rfHint(probes[result.address])}>
+                    {(() => {
+                      const probe = probes[result.address];
+                      if (!probe) return <span className="muted">—</span>;
+                      return (
+                        <span className="rf-cell">
+                          <span className={`badge ${RF_BADGE[probe.verdict] || "info"}`}>
+                            {rfCellText(probe)}
+                          </span>
+                          <span className="muted small rf-city">{probe.tcp?.locations
+                            || probe.http?.locations || ""}</span>
+                        </span>
+                      );
+                    })()}
+                  </td>
                   <td data-label="Пинг">
                     {result.latency_ms != null ? `${Math.round(result.latency_ms)} мс` : "—"}
                   </td>
@@ -681,19 +818,27 @@ export default function Checker() {
                     <div className="row" style={{ gap: 4 }}>
                       <button
                         className="icon-btn"
-                        onClick={() => reputation(result)}
-                        title="NeuroCat: проверить репутацию IP"
-                        aria-label="NeuroCat"
+                        onClick={() => probeOne(result)}
+                        disabled={probing || !!probingRow}
+                        title={`Детекция РФ: проверить ${result.address} с узлов в Москве/СПб`
+                          + "\nGlobalping (основной) + check-host (подтверждение)"}
+                        aria-label="Детекция РФ"
                       >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-                             stroke="currentColor" strokeWidth="2" strokeLinecap="round"
-                             strokeLinejoin="round">
-                          <path d="M4.2 4.2 6 8.3" />
-                          <path d="M19.8 4.2 18 8.3" />
-                          <path d="M5.5 8.3a6.5 6.5 0 0 0 13 0" />
-                          <circle cx="9.5" cy="11.6" r=".9" fill="currentColor" stroke="none" />
-                          <circle cx="14.5" cy="11.6" r=".9" fill="currentColor" stroke="none" />
-                        </svg>
+                        {probingRow === result.address ? (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+                               stroke="currentColor" strokeWidth="2" strokeLinecap="round"
+                               className="spin">
+                            <path d="M21 12a9 9 0 1 1-3.5-7.1" />
+                          </svg>
+                        ) : (
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+                               stroke="currentColor" strokeWidth="2" strokeLinecap="round"
+                               strokeLinejoin="round">
+                            <circle cx="12" cy="12" r="9" />
+                            <path d="M3 12h18" />
+                            <path d="M12 3c2.5 2.6 3.8 5.6 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z" />
+                          </svg>
+                        )}
                       </button>
                       <button
                         className="btn ghost sm"

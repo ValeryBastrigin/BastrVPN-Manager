@@ -30,6 +30,10 @@ def read_settings(db: Session = Depends(get_session)) -> dict:
 def update_settings(payload: SettingsIn, db: Session = Depends(get_session)) -> dict:
     settings_store.set_many(db, payload.values)
     scheduler.reschedule(settings_store.get_int(db, "ping_interval_minutes", 5))
+    # Автопинг локаций: интервал 0 или выключенный тумблер снимают задачу.
+    probe_on = settings_store.get_bool(db, "rf_probe_enabled")
+    probe_minutes = settings_store.get_int(db, "rf_probe_interval_minutes", 15)
+    scheduler.reschedule_probe(probe_minutes if probe_on else 0)
     return settings_store.public_view(db)
 
 

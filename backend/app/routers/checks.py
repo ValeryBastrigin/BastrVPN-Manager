@@ -1,4 +1,4 @@
-"""Модуль 2: проверка IP из подписки + второй уровень NeuroCat."""
+"""Модуль 2: проверка IP из подписки + детекция доступности из РФ."""
 from __future__ import annotations
 
 import logging
@@ -10,7 +10,7 @@ from sqlmodel import Session
 
 from ..db import get_session
 from ..deps import get_current_admin
-from ..services import checks, neurocat, ownership, settings_store
+from ..services import checks, ownership, rfprobe, settings_store
 
 log = logging.getLogger("checks.api")
 
@@ -30,15 +30,15 @@ async def _with_owner(db: Session, payload: dict) -> dict:
 
 
 
-class ReputationIn(BaseModel):
-    address: str
-    port: int = 22
-
-
 class MarkIn(BaseModel):
     address: str
     verdict: str
     comment: str = ""
+
+
+class ProbeIn(BaseModel):
+    # Пусто — прогон по всем адресам подписки; адрес — только эта строка.
+    address: str = ""
 
 
 @router.post("/run")
@@ -90,14 +90,21 @@ async def refresh_subscription(
         raise HTTPException(status_code=502, detail=f"подписка недоступна: {exc}") from exc
 
 
-@router.post("/reputation")
-async def reputation(payload: ReputationIn, db: Session = Depends(get_session)) -> dict:
-    settings = settings_store.get_all(db)
-    if not settings_store.get_bool(db, "neurocat_enabled"):
-        return {"verdict": "disabled", "detail": "второй уровень отключён в настройках"}
-    return await neurocat.check_ip(
-        settings.get("neurocat_url", ""), payload.address, payload.port
-    )
+@router.get("/probe")
+def probe_results(db: Session = Depends(get_session)) -> dict:
+    """Последний замер по каждому адресу: вердикт, источники, локации."""
+    return rfprobe.latest(db)
+
+
+@router.post("/probe/run")
+async def probe_run(payload: ProbeIn | None = None,
+                    db: Session = Depends(get_session)) -> dict:
+    """Ручной прогон детекции: вся подписка или один адрес (кнопка «РФ»)."""
+    try:
+        return await rfprobe.run(db, (payload.address if payload else "").strip())
+    except Exception as exc:  # noqa: BLE001
+        log.exception("детекция РФ не удалась")
+        raise HTTPException(status_code=502, detail=f"детекция РФ: {exc}") from exc
 
 
 @router.post("/mark")

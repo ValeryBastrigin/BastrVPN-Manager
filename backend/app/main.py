@@ -34,10 +34,12 @@ async def lifespan(_: FastAPI):
     init_db()
     with Session(engine) as db:
         minutes = settings_store.get_int(db, "ping_interval_minutes", 5)
+        probe_minutes = settings_store.get_int(db, "rf_probe_interval_minutes", 15)
+        probe_on = settings_store.get_bool(db, "rf_probe_enabled")
     # Журнал замен живёт на диске: после рестарта незавершённые задачи видны
     # в UI как «прервано», а не как 404 «Задача не найдена».
     replace.load_jobs()
-    scheduler.start(minutes)
+    scheduler.start(minutes, probe_minutes if probe_on else 0)
     yield
     scheduler.shutdown()
 

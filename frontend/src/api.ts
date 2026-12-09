@@ -76,8 +76,13 @@ export const api = {
   checkResults: () => request<{ batch_id: string; mode: string; results: any[] }>(
     "/api/checks/results"
   ),
-  reputation: (address: string, port: number) =>
-    request("/api/checks/reputation", { method: "POST", body: JSON.stringify({ address, port }) }),
+  // Детекция РФ: замеры с чужих узлов в Москве/СПб (Globalping + check-host).
+  probeResults: () => request<ProbeLatest>("/api/checks/probe"),
+  runProbe: (address = "") =>
+    request<ProbeRun>("/api/checks/probe/run", {
+      method: "POST",
+      body: JSON.stringify({ address }),
+    }),
   mark: (address: string, verdict: string, comment = "") =>
     request("/api/checks/mark", {
       method: "POST",
@@ -136,6 +141,37 @@ export const api = {
     request<{ job: ReplaceJob; log: string[] }>(`/api/rotation/replace/${jobId}`),
   replaceJobs: () => request<{ jobs: ReplaceJob[] }>("/api/rotation/replace/jobs"),
 };
+
+// Детекция РФ: один замер (тип × источник). 406 от Reality-fallback — это
+// «TLS прошёл», поэтому ok/total важнее самого кода ответа.
+export type ProbeAnswer = {
+  source: string;
+  status: "ok" | "fail" | "unknown";
+  ok: number;
+  total: number;
+  latency_ms: number | null;
+  locations: string;
+  detail: string;
+};
+
+export type ProbeItem = {
+  address: string;
+  port: number;
+  verdict: "available" | "suspected_block" | "down" | "unknown" | string;
+  reason?: string;
+  batch_id?: string;
+  checked_at?: string;
+  tcp: ProbeAnswer | null;
+  http: ProbeAnswer | null;
+};
+
+export type ProbeLatest = {
+  batch_id: string;
+  created_at: string;
+  items: ProbeItem[];
+};
+
+export type ProbeRun = ProbeLatest & { count?: number; skipped?: string };
 
 export type ReplaceStep = {
   name: string;

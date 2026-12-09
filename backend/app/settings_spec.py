@@ -123,12 +123,50 @@ _SPEC: list[dict] = [
     {"key": "ping_probe_url", "group": "IP-чекер", "type": "text",
      "label": "URL для проверки через туннель",
      "default": "https://cp.cloudflare.com/generate_204"},
-    {"key": "neurocat_url", "group": "IP-чекер", "type": "text",
-     "label": "Сайт проверки по узлам (NeuroCat)",
-     "default": "https://neurocat.pro/ip",
-     "help": "Лимит сервиса ~5 проверок в час. Используется как второй уровень."},
-    {"key": "neurocat_enabled", "group": "IP-чекер", "type": "bool",
-     "label": "Использовать второй уровень (NeuroCat)", "default": "true"},
+    # ── Детекция РФ ─────────────────────────────────────────────────────────
+    {"key": "rf_probe_enabled", "group": "Детекция РФ", "type": "bool",
+     "label": "Смотреть на ноды из России", "default": "true",
+     "help": "Проверка идёт не из панели, а с чужих узлов в РФ: видно блокировку, "
+             "которая не ломает локальный туннель."},
+    {"key": "rf_probe_interval_minutes", "group": "Детекция РФ", "type": "number",
+     "label": "Автопинг локаций, минут", "default": "20",
+     "help": "Globalping без токена даёт 250 проб в час (проба — один узел). "
+             "20 адресов × 4 пробы = 80 на прогон, то есть 3 прогона в час."},
+    {"key": "rf_probe_primary", "group": "Детекция РФ", "type": "select",
+     "label": "Основной источник", "default": "globalping",
+     "options": ["globalping", "check-host"],
+     "help": "globalping — 250 измерений/час без ключа, города и провайдеры на выбор. "
+             "check-host — 5 узлов в РФ (Москва/СПб), без документированных лимитов."},
+    {"key": "rf_probe_reserve", "group": "Детекция РФ", "type": "bool",
+     "label": "Подтверждать провал вторым источником", "default": "true",
+     "help": "Резервный источник спрашивается только когда основной показал провал, "
+             "то есть подтверждает блокировку, а не тратит лимит впустую."},
+    {"key": "rf_probe_locations", "group": "Детекция РФ", "type": "text",
+     "label": "Локации Globalping", "default": "Moscow,Saint Petersburg",
+     "help": "Города через запятую или коды стран (RU, FI). Пусто — вся Россия."},
+    {"key": "rf_probe_checkhost_nodes", "group": "Детекция РФ", "type": "text",
+     "label": "Узлы check-host", "default": "ru1,ru2,ru5,ru3,ru4",
+     "help": "ru1/ru2/ru5 — Москва, ru3/ru4 — Санкт-Петербург (список "
+             "https://check-host.net/nodes/hosts)."},
+    {"key": "rf_probe_samples", "group": "Детекция РФ", "type": "number",
+     "label": "Проб на замер", "default": "2",
+     "help": "Сколько узлов Globalping опрашивать на адрес (1…10). Проба — единица "
+             "квоты, поэтому 2 узла на TCP и 2 на TLS."},
+    {"key": "rf_probe_http", "group": "Детекция РФ", "type": "bool",
+     "label": "Проверять TLS/HTTP-хендшейк", "default": "true",
+     "help": "Второй замер: HTTPS-запрос к домену. 406 от Reality-fallback — это "
+             "норма (TLS прошёл); сетевой таймаут — признак DPI."},
+    {"key": "rf_probe_concurrency", "group": "Детекция РФ", "type": "number",
+     "label": "Адресов параллельно", "default": "3",
+     "help": "Чтобы прогон 12 адресов не растягивался на минуты."},
+    {"key": "rf_probe_max_addresses", "group": "Детекция РФ", "type": "number",
+     "label": "Максимум адресов за прогон", "default": "20",
+     "help": "Страховка от лимита источников: один адрес — два измерения "
+             "(TCP + TLS). 20 адресов × 4 прогона в час = 160 из 250."},
+    {"key": "rf_probe_globalping_token", "group": "Детекция РФ", "type": "secret",
+     "label": "Globalping: токен (необязательно)", "default": "",
+     "help": "Без токена 250 измерений в час. Токен (GitHub-спонсор) поднимает квоту."},
+
     # ── Авторотация ─────────────────────────────────────────────────────────
     {"key": "rotation_strategy", "group": "Авторотация", "type": "select",
      "label": "Стратегия ротации", "default": "change_ip",
@@ -328,8 +366,8 @@ _SPEC: list[dict] = [
 DEFAULTS: dict[str, dict] = {item["key"]: item for item in _SPEC}
 
 SECRET_TYPES = {"secret", "secret_textarea"}
-GROUPS_ORDER = ["Автонода", "Marzban", "IP-чекер", "Авторотация", "DNS нод",
-                "Хостинги", "Уведомления"]
+GROUPS_ORDER = ["Автонода", "Marzban", "IP-чекер", "Детекция РФ", "Авторотация",
+                "DNS нод", "Хостинги", "Уведомления"]
 
 
 def spec_list() -> list[dict]:

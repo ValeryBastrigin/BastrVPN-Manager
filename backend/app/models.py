@@ -57,6 +57,30 @@ class CheckResult(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow)
 
 
+class ProbeResult(SQLModel, table=True):
+    """Замер доступности адреса с узлов РФ (модуль «Детекция РФ»).
+
+    Один адрес и один тип замера (tcp/tls) — одна строка на прогон. Источник
+    (Globalping или check-host) хранится в строке: по нему видно, чьими
+    глазами мы смотрели на ноду.
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    batch_id: str = ""
+    address: str = ""
+    port: int = 443
+    kind: str = "tcp"  # tcp | http
+    source: str = ""  # globalping | check-host
+    status: str = "ok"  # ok | fail | unknown
+    verdict: str = "unknown"  # available | suspected_block | down | unknown
+    probes_ok: int = 0
+    probes_total: int = 0
+    latency_ms: Optional[float] = None
+    locations: str = ""
+    detail: str = Field(default="", sa_column=Column(Text, default=""))
+    created_at: datetime = Field(default_factory=utcnow)
+
+
 class RotationLog(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     provider: str = ""
