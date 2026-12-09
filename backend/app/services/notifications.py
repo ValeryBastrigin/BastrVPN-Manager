@@ -243,12 +243,17 @@ def diagnose(db: Session, address: str, threshold: int = 0) -> dict:
 
     try:
         from .checks import failing_addresses
+        from .rfprobe import canary_cached
         from .settings_store import get_int
 
         limit = int(threshold or get_int(db, "ping_fail_threshold", 3) or 3)
         info = (failing_addresses(db, limit) or {}).get(address) or {}
         snapshot["fails"] = int(info.get("fails") or 0)
         snapshot["threshold"] = limit
+        # Контрольный замер: он объясняет, почему падение не всегда вина IP.
+        canary = canary_cached(db, 60)
+        if canary:
+            snapshot["canary"] = canary
     except Exception:  # noqa: BLE001
         log.warning("диагностика %s: не удалось посчитать провалы", address)
 
@@ -277,6 +282,11 @@ def reason_summary(snapshot: dict) -> str:
     verdict = str(snapshot.get("probe_verdict") or "")
     if verdict and verdict not in {"available", "unknown"}:
         parts.append(f"вердикт детекции: {verdict}")
+
+    canary = snapshot.get("canary") or {}
+    if canary.get("status") == "down":
+        parts.append(f"эталон {canary.get('target')} недоступен из РФ — "
+                     "похоже на белые списки, а не на смерть IP")
 
     check = snapshot.get("check") or {}
     if check.get("detail"):

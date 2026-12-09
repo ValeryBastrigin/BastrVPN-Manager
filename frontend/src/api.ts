@@ -131,6 +131,25 @@ export const api = {
   // Предполётная проверка «Заменить»: дневной лимит и cooldown по серверам.
   // Считается по журналу ротаций, к провайдерам не ходит.
   rotationLimits: () => request<RotationLimits>("/api/rotation/limits"),
+  // Свитч «нода на авторотации»: состояние живёт на сервере, а не в браузере —
+  // иначе движок не знал бы, что ноду сняли с ротации.
+  rotationPolicy: () =>
+    request<{ policy: RotationPolicy; targets: Record<string, RotationTarget> }>(
+      "/api/rotation/policy"
+    ),
+  rotationTargets: () =>
+    request<{ targets: Record<string, RotationTarget> }>("/api/rotation/targets"),
+  setRotationTarget: (address: string, auto_rotation: boolean, strategy = "") =>
+    request<{ target: RotationTarget; policy: RotationPolicy }>("/api/rotation/targets", {
+      method: "POST",
+      body: JSON.stringify({ address, auto_rotation, strategy }),
+    }),
+  rotationStats: (days = 30) =>
+    request<RotationStatsPayload>(`/api/rotation/stats?days=${days}`),
+  // Контрольный замер: жив ли эталон глазами узлов РФ (белые списки или нет).
+  rotationCanary: () =>
+    request<{ canary: CanaryState }>("/api/rotation/canary", { method: "POST" }),
+
   blockedIps: () =>
     request<{
       threshold: number;
@@ -223,6 +242,75 @@ export type RotationLimits = {
     last_at: string;
     until: string;
   }>;
+};
+
+// Политика авторотации: стратегия по каждому хостеру, пороги и авто-режим.
+// `strategies` — то, что реально применится: Aeza/Hostes = recreate (машина
+// пересоздаётся), Timeweb = change_ip (меняется адрес живой машины).
+export type RotationPolicy = {
+  providers: Record<string, string>;
+  strategies: Record<string, string>;
+  strategy: string;
+  auto: boolean;
+  threshold: number;
+  rf_threshold: number;
+  require_rf: boolean;
+  cooldown_hours: number;
+  daily_limit: number;
+};
+
+// Свитч ноды на авторотации: ключ — адрес из подписки.
+export type RotationTarget = {
+  address: string;
+  auto_rotation: boolean;
+  strategy: string;
+  provider: string;
+  provider_server_id: string;
+  note: string;
+  updated_at: string;
+};
+
+// Контрольный замер: эталон проверяется с тех же узлов РФ, что и ноды.
+// status = down означает «глушат сеть/белые списки», а не мёртвый IP.
+export type CanaryState = {
+  status: string;
+  target: string;
+  checked_at: string;
+  ok: number;
+  total: number;
+  source: string;
+  detail: string;
+  locations: string;
+};
+
+export type RotationStats = {
+  days: number;
+  since: string;
+  totals: {
+    decisions: number;
+    rotated: number;
+    skipped: number;
+    errors: number;
+    whitelist_skips: number;
+    avg_rotation_ms: number;
+  };
+  by_strategy: Record<string, number>;
+  by_provider: Record<string, number>;
+  by_trigger: Record<string, number>;
+  by_reason: Record<string, number>;
+  reasons: Record<string, string>;
+  daily: { date: string; rotated: number; skipped: number; error: number }[];
+  recent: {
+    id: number; address: string; provider: string; strategy: string;
+    trigger: string; status: string; reason: string; detail: string;
+    verdict: string; canary: string; duration_ms: number; created_at: string;
+  }[];
+};
+
+export type RotationStatsPayload = {
+  stats: RotationStats;
+  policy: RotationPolicy;
+  canary: CanaryState | null;
 };
 
 export type ReplaceJob = {

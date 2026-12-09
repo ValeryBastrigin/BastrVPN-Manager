@@ -12,8 +12,8 @@ from sqlmodel import Session, select
 from ..models import RotationLog, ServerNode, Setting, utcnow
 from .providers.base import ProviderError
 from .providers.registry import get_provider
-from . import ownership, settings_store, telegram
-from . import notifications
+from . import notifications, ownership, rfprobe, settings_store, telegram
+from . import rotation_policy as policy
 from .deploy import marzban_client, panel_host  # noqa: F401
 
 log = logging.getLogger("rotation")
@@ -297,12 +297,11 @@ async def execute(provider_key: str, server_id: str, db: Session, settings: dict
     с причиной и шагами, дубль в ленте не нужен.
     """
     provider = get_provider(provider_key, settings)
-    # Провайдер, который не умеет менять адрес живой машине (Aeza), идёт
-    # пересозданием: иначе пайп упадёт на «IP не изменился». Timeweb умеет —
-    # у него floating IPv4 меняется у живой машины.
+    # Стратегию определяет провайдер: Aeza и Hostes не меняют адрес живой
+    # машине (recreate), Timeweb меняет floating IPv4 (change_ip). Настройка
+    # «Стратегия ротации» работает как ручной форс для всех сразу.
     if not strategy:
-        strategy = ("recreate" if getattr(provider, "replace_strategy", "change_ip") == "recreate"
-                    else (settings.get("rotation_strategy") or "change_ip"))
+        strategy = policy.provider_strategy(db, provider_key)
     if not provider.configured:
         raise ProviderError(f"{provider.label}: не задан API-ключ")
     _guard(db, settings, provider_key, server_id)
@@ -494,6 +493,11 @@ def blocked_report(db: Session) -> dict:
             "provider": node.provider if node else "",
             "provider_server_id": node.provider_server_id if node else "",
             "rotatable": bool(node and node.provider and node.provider_server_id),
+            # Свитч и стратегия — чтобы в «Диагностике» было видно, тронет ли
+            # движок эту ноду и каким способом.
+            "auto_rotation": policy.is_enabled(db, address),
+            "strategy": (policy.strategy_for_address(db, address, node.provider)
+                         if node and node.provider else ""),
         })
     return {
         "threshold": threshold,
@@ -609,28 +613,52 @@ def _record_block(db: Session, address: str, fails: int, detail: str,
 async def handle_blocks(db: Session, settings: dict) -> dict:
     """Серия провалов IP → уведомление, а в авторежиме — смена IP.
 
-    Вызывается после каждого прогона проверок. Без авторежима только предупреждает
-    (не чаще раза в ALERT_TTL_HOURS на адрес), чтобы не спамить каждый прогон.
+    Решение принимают два триггера: туннель из панели (чекер) и контуры РФ
+    (Москва/СПб). Порядок проверок перед ротацией важен:
+
+      1. свитч ноды — выключенную ноду движок не трогает;
+      2. контрольный замер — если эталон из тех же узлов РФ тоже не отвечает,
+         глушат сеть (белые списки), а не IP, и менять адрес бессмысленно;
+      3. подтверждение из РФ — провал туннеля без него ждёт оператора.
+
+    Каждое решение (включая пропуск) пишется в статистику авторотации.
     """
     from .checks import failing_addresses, mark_verdict
 
     threshold = settings_store.get_int(db, "ping_fail_threshold", 3)
+    rf_threshold = settings_store.get_int(db, "rf_probe_block_threshold", 2)
+    rf_on = settings_store.get_bool(db, "rf_probe_enabled")
     failing = failing_addresses(db, threshold)
-    if not failing:
+    rf_failing = rfprobe.failing_series(db, rf_threshold) if rf_on else {}
+    if not failing and not rf_failing:
         return {"blocked": 0, "rotated": [], "alerted": [], "skipped": []}
 
     auto = settings_store.get_bool(db, "rotation_auto")
+    require_rf = settings_store.get_bool(db, "rotation_require_rf")
     already = _recent_alerts(db)
     rotated: list[dict] = []
     alerted: list[str] = []
     skipped: list[dict] = []
+    blackout_hits: list[str] = []
 
-    for address, info in sorted(failing.items()):
+    # Один контрольный замер на прогон (из кэша, если он молод): квота
+    # источников тратится только когда триггер уже сработал.
+    canary = await rfprobe.canary_refresh(db, settings)
+    blackout = bool(canary and canary.get("status") == "down")
+    canary_name = str((canary or {}).get("status") or "")
+
+    for address in sorted(set(failing) | set(rf_failing)):
+        info = failing.get(address) or {}
+        rf = rf_failing.get(address) or {}
+        fails = int(info.get("fails") or 0)
+        rf_fails = int(rf.get("rf_fails") or 0)
+        verdict = str(rf.get("verdict") or "")
+        detail = str(info.get("detail") or rf.get("detail") or "без деталей")[:160]
+        trigger = "checker" if info else "rf"
+        seen = address in already
+
         node = _node_for_ip(db, address)
-        fails = info.get("fails", threshold)
-        detail = str(info.get("detail") or "без деталей")[:160]
-
-        if not (node and node.provider and node.provider_server_id) and address not in already:
+        if not (node and node.provider and node.provider_server_id) and not seen:
             # Первый раз видим этот IP выпавшим — пробуем опознать сервер у хостера
             # (ноды, развёрнутые до появления «Автоноды», в базе отсутствуют).
             node = await resolve_node_by_ip(db, settings, address) or node
@@ -638,40 +666,114 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
         if not (node and node.provider and node.provider_server_id):
             skipped.append({"address": address,
                             "reason": "нода не найдена в «Автоноде» — менять IP нечем"})
-            if address not in already:
+            policy.record(db, address=address, status="skipped", reason="no_provider",
+                          trigger=trigger, detail=detail, verdict=verdict,
+                          canary=canary_name, fails=fails, rf_fails=rf_fails)
+            if not seen:
                 alerted.append(address)
-                _record_block(db, address, fails, detail, None)
+                _record_block(db, address, fails or rf_fails, detail, None)
                 await telegram.notify(
                     settings,
-                    f"⚠️ <b>IP выпал</b>\n{address} — {fails} прогонов подряд\n{detail}\n"
-                    "Ноды нет в «Автоноде»: ротация только вручную.",
+                    f"⚠️ <b>IP выпал</b>\n{address} — {fails or rf_fails} прогонов подряд\n"
+                    f"{detail}\nНоды нет в «Автоноде»: ротация только вручную.",
+                )
+            continue
+
+        base = dict(address=address, provider=node.provider,
+                    provider_server_id=str(node.provider_server_id),
+                    strategy=policy.strategy_for_address(db, address, node.provider),
+                    trigger=trigger, detail=detail, verdict=verdict,
+                    canary=canary_name, fails=fails, rf_fails=rf_fails)
+
+        # 1. Свитч ноды: снятую с авторотации машину движок не трогает.
+        if not policy.is_enabled(db, address):
+            skipped.append({"address": address, "reason": "нода снята с авторотации"})
+            policy.record(db, status="skipped", reason="auto_off", **base)
+            if not seen:
+                alerted.append(address)
+                notifications.record_safe(
+                    kind="block", severity="info",
+                    title=f"Ротация пропущена: {address}",
+                    body="\n".join([
+                        f"{fails or rf_fails} прогонов без ответа, но нода снята "
+                        "с авторотации — IP не меняем.",
+                        f"Нода: {node.name or address} · {node.provider} "
+                        f"#{node.provider_server_id}",
+                        "Включить обратно: свитч в карточке ноды («IP-чекер»).",
+                    ]),
+                    details={"reason": "auto_off", "fails": fails,
+                             "rf_fails": rf_fails, "verdict": verdict},
+                    address=address, provider=node.provider,
+                    provider_server_id=str(node.provider_server_id),
+                )
+            continue
+
+        # 2. Контрольный замер: сеть/белые списки лежат целиком — это не IP.
+        if blackout:
+            blackout_hits.append(address)
+            policy.record(db, status="skipped", reason="local_blackout", **base)
+            continue
+
+        # 3. Ротация по провалу туннеля требует подтверждения из РФ: иначе
+        # белые списки в Москве/СПб выглядели бы как мёртвая нода.
+        if (require_rf and rf_on and trigger == "checker" and not rf
+                and verdict not in {"down", "suspected_block", "local_blackout"}):
+            skipped.append({"address": address, "reason": "нет подтверждения из РФ"})
+            policy.record(db, status="skipped", reason="rf_unconfirmed", **base)
+            if not seen:
+                alerted.append(address)
+                notifications.record_safe(
+                    kind="block", severity="warn",
+                    title=f"Ротация на паузе: {address}",
+                    body="\n".join([
+                        f"{fails} прогонов туннеля без ответа, но контуры РФ "
+                        "блокировку не подтвердили — ждём следующий замер.",
+                        "Порог РФ: «Настройки → Детекция РФ → Провалов подряд до ротации».",
+                        "Ротировать вручную можно кнопкой «Заменить» в «IP-чекере».",
+                    ]),
+                    details={"reason": "rf_unconfirmed", "fails": fails,
+                             "verdict": verdict, "canary": canary},
+                    address=address, provider=node.provider,
+                    provider_server_id=str(node.provider_server_id),
                 )
             continue
 
         if not auto:
             skipped.append({"address": address, "reason": "авторежим выключен"})
-            if address not in already:
+            policy.record(db, status="skipped", reason="auto_mode_off", **base)
+            if not seen:
                 alerted.append(address)
-                _record_block(db, address, fails, detail, node)
+                _record_block(db, address, fails or rf_fails, detail, node)
                 await telegram.notify(
                     settings,
-                    f"⚠️ <b>IP выпал</b>\n{address} — {fails} прогонов подряд\n{detail}\n"
-                    f"{node.name} ({node.provider} #{node.provider_server_id})\n"
+                    f"⚠️ <b>IP выпал</b>\n{address} — {fails or rf_fails} прогонов подряд\n"
+                    f"{detail}\n{node.name} ({node.provider} #{node.provider_server_id})\n"
                     "Авторежим выключен — смена IP ждёт подтверждения.",
                 )
             continue
 
+        started = time.time()
         try:
-            result = await execute(node.provider, node.provider_server_id, db, settings)
-            mark_verdict(db, address, "blocked_by_rkn", f"авторотация: {fails} провалов")
+            result = await execute(node.provider, node.provider_server_id, db, settings,
+                                   base["strategy"])
+            mark_verdict(db, address, "blocked_by_rkn",
+                         f"авторотация: {fails or rf_fails} провалов")
             rotated.append({"address": address, **result})
+            policy.record(
+                db,
+                status="rotated",
+                reason="rf_block" if trigger == "rf" else "checker_fails",
+                duration_ms=int((time.time() - started) * 1000), **base)
         except ProviderError as exc:
             skipped.append({"address": address, "reason": str(exc)})
-            if address not in already:
+            policy.record(db, status="error", reason="guard",
+                          duration_ms=int((time.time() - started) * 1000),
+                          **{**base, "detail": str(exc)})
+            if not seen:
                 alerted.append(address)
                 _record(db, severity="err",
                         title=f"Ротация не выполнена: {address}",
-                        body=f"{fails} провалов подряд · {exc}",
+                        body=f"{fails or rf_fails} провалов подряд · {exc}",
                         address=address, provider=node.provider,
                         server_id=str(node.provider_server_id),
                         extra={"fails": fails, "detail": detail})
@@ -681,16 +783,46 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
         except Exception as exc:  # noqa: BLE001
             log.exception("ротация %s не удалась", address)
             skipped.append({"address": address, "reason": f"{type(exc).__name__}: {exc}"})
-            _record(db, severity="err",
-                    title=f"Ротация упала: {address}",
-                    body=f"{type(exc).__name__}: {exc}",
-                    address=address, provider=node.provider,
-                    server_id=str(node.provider_server_id),
-                    extra={"fails": fails, "detail": detail})
+            policy.record(db, status="error", reason="error",
+                          duration_ms=int((time.time() - started) * 1000),
+                          **{**base, "detail": f"{type(exc).__name__}: {exc}"})
+            if not seen:
+                alerted.append(address)
+                _record(db, severity="err",
+                        title=f"Ротация упала: {address}",
+                        body=f"{type(exc).__name__}: {exc}",
+                        address=address, provider=node.provider,
+                        server_id=str(node.provider_server_id),
+                        extra={"fails": fails, "detail": detail})
+
+    # Белые списки — одно сводное событие на прогон: иначе при глушении сети
+    # в ленте появляется по строке на каждый адрес.
+    if blackout_hits:
+        notifications.record_safe(
+            kind="block", severity="warn",
+            title=f"Похоже на белые списки: {len(blackout_hits)} IP без ротации",
+            body="\n".join([
+                f"Контрольный замер {canary.get('target')}: не отвечает "
+                f"({canary.get('ok')}/{canary.get('total')}) — сеть глушат локально.",
+                f"Адреса: {', '.join(blackout_hits[:6])}"
+                + (" …" if len(blackout_hits) > 6 else ""),
+                "Ротация отменена: смена IP не вернёт доступ, пока фильтр включён.",
+                "Если это ошибка — выключите «Детекция РФ → Контрольный замер».",
+            ]),
+            details={"canary": canary, "addresses": blackout_hits},
+        )
+        await telegram.notify(
+            settings,
+            f"🛡 <b>Похоже на белые списки</b>\nэталон {canary.get('target')} "
+            f"недоступен из РФ ({canary.get('ok')}/{canary.get('total')})\n"
+            f"без ротации: {len(blackout_hits)} IP",
+        )
 
     _remember_alerts(db, alerted)
-    log.info("блокировки: %s выпало, ротаций %s, уведомлений %s",
-             len(failing), len(rotated), len(alerted))
-    return {"blocked": len(failing), "rotated": rotated,
-            "alerted": alerted, "skipped": skipped}
+    log.info("блокировки: %s выпало, РФ %s, ротаций %s, уведомлений %s, белый список %s",
+             len(failing), len(rf_failing), len(rotated), len(alerted),
+             len(blackout_hits))
+    return {"blocked": len(set(failing) | set(rf_failing)), "rotated": rotated,
+            "alerted": alerted, "skipped": skipped,
+            "canary": canary, "blackout": blackout_hits}
 

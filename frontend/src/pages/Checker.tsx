@@ -52,6 +52,9 @@ const RF_VERDICT: Record<string, string> = {
   available: "доступна",
   suspected_block: "похоже на блок",
   down: "недоступна",
+  // Контрольный замер не прошёл: глушат сеть/включили белые списки — про ноду
+  // такой прогон не говорит ничего.
+  local_blackout: "локальное глушение",
   unknown: "нет данных",
 };
 
@@ -59,6 +62,7 @@ const RF_BADGE: Record<string, string> = {
   available: "ok",
   suspected_block: "warn",
   down: "err",
+  local_blackout: "info",
   unknown: "info",
 };
 
@@ -162,8 +166,28 @@ function hostDetail(result: Result) {
 // удаляется — там «Заменить» меняет только адрес.
 const RECREATE_PROVIDERS = ["aeza", "hostes"];
 
-// Ключ для свитчей «нода активна»: состояние живёт в браузере, пока бэкенд не
-// научился его принимать (следующий шаг — исключение из ротации и подписки).
+// Человеческий текст стратегии: одна и та же подпись в карточке ноды и в
+// подтверждении кнопки «Заменить».
+function strategyLabel(value: string) {
+  if (value === "recreate") return "пересоздание (recreate)";
+  if (value === "change_ip") return "смена IP (change_ip)";
+  return "—";
+}
+
+function strategyHint(value: string) {
+  if (value === "recreate") {
+    return "Хостер не меняет адрес живой машины: панель удалит её и закажет "
+      + "такую же новую (Aeza, Hostes).";
+  }
+  if (value === "change_ip") {
+    return "Адрес меняется у той же машины: дешевле и быстрее (Timeweb).";
+  }
+  return "Провайдер не определён — стратегия будет выбрана при ротации.";
+}
+
+// Ключ для свитчей «нода на авторотации» больше не используется: состояние
+// живёт на сервере (/api/rotation/targets), иначе движок не знал бы о
+// выключенных нодах. Константа оставлена только для миграции старых браузеров.
 const ENABLED_KEY = "checker.enabled";
 
 // Компактный тумблер в стиле Termius: узкая «дорожка» + бегунок, состояние
@@ -291,34 +315,70 @@ export default function Checker() {
   const [probes, setProbes] = useState<Record<string, ProbeItem>>({});
   const [probing, setProbing] = useState(false);
   const [probingRow, setProbingRow] = useState("");
-  // Свитч «нода активна»: пока это метка только в интерфейсе (бэкенд её не
-  // читает) — определяем вид и место, поведение включим вместе с ротацией.
+  // Свитч «нода на авторотации»: состояние приходит с сервера, выключенную
+  // ноду движок не трогает (промах «белые списки» тоже виден здесь).
   const [enabled, setEnabled] = useState<Record<string, boolean>>({});
+  // Стратегия ротации по провайдеру: recreate у Aeza/Hostes, change_ip у Timeweb.
+  const [strategies, setStrategies] = useState<Record<string, string>>({});
   // Раскрытые карточки на телефоне: по умолчанию строка свёрнута до одной-двух
   // линий, детали открываются тапом по шеврону.
   const [opened, setOpened] = useState<string[]>([]);
 
   useEffect(() => {
+    // Свитч раньше жил в localStorage: старое значение читаем один раз, чтобы
+    // не потерять настройки оператора, и сразу отправляем его на сервер.
     try {
       const saved = JSON.parse(localStorage.getItem(ENABLED_KEY) || "{}");
       if (saved && typeof saved === "object" && !Array.isArray(saved)) {
-        setEnabled(saved as Record<string, boolean>);
+        for (const [address, value] of Object.entries(saved)) {
+          if (value === false) {
+            void api.setRotationTarget(address, false).catch(() => undefined);
+          }
+        }
+        localStorage.removeItem(ENABLED_KEY);
       }
     } catch {
       // повреждённое значение в localStorage не должно ломать страницу
     }
   }, []);
 
-  function toggleEnabled(address: string, value: boolean) {
-    setEnabled((prev) => {
-      const next = { ...prev, [address]: value };
-      try {
-        localStorage.setItem(ENABLED_KEY, JSON.stringify(next));
-      } catch {
-        // приватный режим браузера — живём без сохранения
+  async function toggleEnabled(address: string, value: boolean) {
+    const previous = enabled[address] !== false;
+    setEnabled((prev) => ({ ...prev, [address]: value }));
+    try {
+      const res = await api.setRotationTarget(address, value);
+      setStrategies((prev) => res.policy?.strategies || prev);
+      setNote(value
+        ? `${address}: на авторотации — серия провалов сменит IP автоматически`
+        : `${address}: снята с авторотации — IP меняется только вручную`);
+    } catch (err: any) {
+      // Сервер — источник правды: при ошибке возвращаем прежнее положение,
+      // иначе свитч покажет состояние, которого движок не видит.
+      setEnabled((prev) => ({ ...prev, [address]: previous }));
+      setError(`Авторотация ${address}: ${err.message || "не сохранена"}`);
+    }
+  }
+
+  async function loadTargets() {
+    try {
+      const { policy, targets } = await api.rotationPolicy();
+      const map: Record<string, boolean> = {};
+      for (const [address, item] of Object.entries(targets || {})) {
+        map[address] = item.auto_rotation !== false;
       }
-      return next;
-    });
+      setEnabled(map);
+      setStrategies(policy?.strategies || {});
+    } catch {
+      // старая панель: свитчи останутся включёнными по умолчанию
+    }
+  }
+
+  // Стратегия для строки: серверная карта приоритетнее локального списка
+  // (настройка «Стратегия ротации» может форсировать значение).
+  function strategyFor(result: Result) {
+    if (!result.provider || result.provider_approx) return "";
+    return strategies[result.provider]
+      || (RECREATE_PROVIDERS.includes(result.provider) ? "recreate" : "change_ip");
   }
 
   function toggleOpen(address: string) {
@@ -334,6 +394,7 @@ export default function Checker() {
   async function init() {
     void loadLimits();
     void loadProbes();
+    void loadTargets();
     try {
       const { fields } = await api.settings();
       const saved = fields.find((item) => item.key === "sub_link")?.value || "";
@@ -759,8 +820,9 @@ export default function Checker() {
             checked={isOn}
             onChange={(value) => toggleEnabled(result.address, value)}
             hint={isOn
-              ? "Нода активна: пока это метка в панели — ротация её не учитывает"
-              : "Нода выключена: пока это метка в панели — ротация её не учитывает"}
+              ? "Нода на авторотации: серия провалов → панель сменит IP сама "
+                + "(стратегия зависит от хостера)"
+              : "Нода снята с авторотации: IP меняется только вручную кнопкой «Заменить»"}
           />
         </div>
         <div className="node-tools">
@@ -794,6 +856,18 @@ export default function Checker() {
             </dd></div>
             <div className="full"><dt>Локация</dt><dd>{result.remark || "—"}</dd></div>
             <div className="full"><dt>Детекция РФ</dt><dd>{rfCell(probe)}</dd></div>
+            <div><dt>Авторотация</dt><dd>
+              {isOn
+                ? <span className="badge ok">включена</span>
+                : <span className="badge info">выключена</span>}
+            </dd></div>
+            <div><dt>Стратегия</dt><dd title={strategyHint(strategyFor(result))}>
+              {strategyFor(result)
+                ? <span className={`badge ${strategyFor(result) === "recreate" ? "warn" : "ok"}`}>
+                  {strategyLabel(strategyFor(result))}
+                </span>
+                : <span className="muted">—</span>}
+            </dd></div>
             {result.detail && (
               <div className="full"><dt>Причина</dt><dd>{result.detail}</dd></div>
             )}
@@ -937,7 +1011,7 @@ export default function Checker() {
             <table>
             <thead>
               <tr>
-                <th title="Свитч активности ноды: пока это метка в панели, ротация её не учитывает">
+                <th title="Свитч авторотации: включённая нода меняет IP сама при серии провалов, выключенная — только вручную">
                   Вкл
                 </th>
                 <th>IP</th>
@@ -964,7 +1038,9 @@ export default function Checker() {
                     <NodeSwitch
                       checked={enabled[result.address] !== false}
                       onChange={(value) => toggleEnabled(result.address, value)}
-                      hint="Активность ноды: пока метка в панели — ротация её не учитывает"
+                      hint={enabled[result.address] !== false
+                        ? "Нода на авторотации: движок сменит IP сам при серии провалов"
+                        : "Нода снята с авторотации: IP меняется только вручную"}
                     />
                   </td>
                   <td
@@ -985,6 +1061,14 @@ export default function Checker() {
                       <span className="host-cell">
                         <span className="badge info">{hostLabel(result)}</span>
                         <span className="muted small host-server">{hostDetail(result)}</span>
+                        {strategyFor(result) && (
+                          <span
+                            className="muted small host-strategy"
+                            title={strategyHint(strategyFor(result))}
+                          >
+                            {strategyLabel(strategyFor(result))}
+                          </span>
+                        )}
                       </span>
                     ) : (
                       <span className="muted">—</span>

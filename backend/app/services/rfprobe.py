@@ -19,16 +19,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 from sqlalchemy import delete
 from sqlmodel import Session, select
 
-from ..models import CheckResult, ProbeResult, ServerNode
+from ..models import CheckResult, ProbeResult, ServerNode, Setting, utcnow
 from . import settings_store
 
 log = logging.getLogger("rfprobe")
@@ -432,10 +433,22 @@ async def measure(client: httpx.AsyncClient, kind: str, target: str, port: int,
     return _merge(real, kind)
 
 
-def decide(tcp: Answer | None, http: Answer | None, port: int) -> tuple[str, str]:
-    """Вердикт по двум замерам: available / suspected_block / down / unknown."""
+def decide(tcp: Answer | None, http: Answer | None, port: int,
+           blackout: bool = False) -> tuple[str, str]:
+    """Вердикт по двум замерам: available / suspected_block / down / unknown.
+
+    `blackout` — контрольный замер эталона с тех же узлов РФ не прошёл. Тогда
+    «нода не отвечает» означает «сеть не пускает», а не «IP умер»: ротация
+    такого адреса только сожгла бы деньги.
+    """
     if tcp is None and http is None:
         return "unknown", "замеры не выполнены"
+    if blackout and tcp is not None and tcp.total and tcp.ok == 0:
+        return "local_blackout", ("эталон тоже недоступен из РФ — локальное глушение "
+                                  "(белые списки), адрес не при чём")
+    if blackout and tcp is not None and tcp.ok and http is not None and not http.ok:
+        return "local_blackout", ("TCP проходит, эталон и TLS не отвечают — "
+                                  "похоже на фильтрацию канала, а не блокировку IP")
     if tcp is not None and tcp.total and tcp.ok == 0:
         return "down", "TCP-порт не отвечает ни с одного узла РФ"
     if tcp is not None and tcp.ok > 0:
@@ -451,6 +464,176 @@ def decide(tcp: Answer | None, http: Answer | None, port: int) -> tuple[str, str
         return "unknown", f"порт {port} не TLS — HTTP-замер не проводился"
     return "unknown", "источники не вернули результат"
 
+
+
+# ── контрольный замер: белые списки и локальное глушение ─────────────────────
+
+# Эталон для проверки «а сеть-то вообще жива?». Если из Москвы и СПб не
+# открывается ни один нейтральный адрес, значит глушат канал/включили белые
+# списки, а не умер IP ноды: менять адрес в такой ситуации бессмысленно и
+# дорого.
+DEFAULT_CANARY = "1.1.1.1:443"
+CANARY_KEY = "rf_canary_state"
+
+
+def _canary_saved(db: Session) -> dict | None:
+    row = db.get(Setting, CANARY_KEY)
+    if not row or not row.value:
+        return None
+    try:
+        data = json.loads(row.value)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def canary_cached(db: Session, max_age_minutes: int = 15) -> dict | None:
+    """Последний контрольный замер, если он не старше `max_age_minutes`."""
+    data = _canary_saved(db)
+    if not data:
+        return None
+    try:
+        when = datetime.fromisoformat(str(data.get("checked_at") or ""))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    if datetime.now(timezone.utc) - when > timedelta(minutes=max(1, max_age_minutes)):
+        return None
+    return data
+
+
+def _save_canary(db: Session, payload: dict) -> None:
+    row = db.get(Setting, CANARY_KEY) or Setting(key=CANARY_KEY, value="")
+    row.value = json.dumps(payload, ensure_ascii=False)
+    row.updated_at = utcnow()
+    db.add(row)
+    db.commit()
+
+
+async def canary_probe(client: httpx.AsyncClient, settings: dict,
+                       locations: list[dict] | None = None,
+                       nodes: list[str] | None = None, samples: int = 1,
+                       state: dict | None = None) -> dict:
+    """Замер эталона с тех же узлов РФ: «сеть жива или лежит целиком»."""
+    raw = str(settings.get("rf_probe_canary_target") or DEFAULT_CANARY).strip()
+    host, _, port_text = raw.partition(":")
+    host = host.strip()
+    port = int(port_text) if port_text.isdigit() else 443
+    checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if not host:
+        return {"status": "unknown", "target": raw, "checked_at": checked_at,
+                "ok": 0, "total": 0, "source": "",
+                "detail": "эталон не задан — контрольный замер пропущен",
+                "locations": ""}
+    locations = locations if locations is not None else parse_locations(
+        settings.get("rf_probe_locations", DEFAULT_LOCATIONS))
+    nodes = nodes if nodes is not None else parse_nodes(
+        settings.get("rf_probe_checkhost_nodes", DEFAULT_CHECKHOST_NODES))
+    try:
+        answer = await measure(client, "tcp", host, port, settings, locations,
+                               nodes, max(1, min(3, samples)), state)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("контрольный замер %s: %s", raw, exc)
+        return {"status": "unknown", "target": raw, "checked_at": checked_at,
+                "ok": 0, "total": 0, "source": "",
+                "detail": f"замер не выполнен: {exc}"[:300], "locations": ""}
+    if answer is None or not answer.total:
+        return {"status": "unknown", "target": raw, "checked_at": checked_at,
+                "ok": 0, "total": 0, "source": answer.source if answer else "",
+                "detail": (answer.detail if answer else "источники не ответили")[:300],
+                "locations": answer.locations if answer else ""}
+    status = "ok" if answer.ok else "down"
+    return {
+        "status": status,
+        "target": raw,
+        "checked_at": checked_at,
+        "ok": answer.ok,
+        "total": answer.total,
+        "source": answer.source,
+        "detail": (answer.detail or "")[:300],
+        "locations": (answer.locations or "")[:120],
+    }
+
+
+async def canary_refresh(db: Session, settings: dict,
+                         max_age_minutes: int = 15, force: bool = False) -> dict | None:
+    """Свежий контрольный замер (из кэша, если он молод). None — выключено."""
+    if not _bool(settings, "rf_probe_canary", True):
+        return None
+    if not force:
+        cached = canary_cached(db, max_age_minutes)
+        if cached is not None:
+            return cached
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=15.0),
+                                 follow_redirects=True) as client:
+        fresh = await canary_probe(
+            client, settings,
+            samples=max(1, min(3, _int(settings, "rf_probe_samples", 2))),
+        )
+    _save_canary(db, fresh)
+    log.info("контрольный замер %s: %s (%s/%s)", fresh.get("target"),
+             fresh.get("status"), fresh.get("ok"), fresh.get("total"))
+    return fresh
+
+
+def failing_series(db: Session, threshold: int = 2) -> dict[str, dict]:
+    """Адреса, провалившие `threshold` прогонов детекции РФ подряд.
+
+    Второй триггер авторотации: туннель из панели может быть живым, а из
+    Москвы/СПб адрес уже не открывается — это блокировка снаружи. Серия важна:
+    одиночный прогон при белых списках даёт ложные срабатывания.
+    """
+    threshold = max(1, int(threshold))
+    rows = db.exec(
+        select(ProbeResult).order_by(ProbeResult.id.desc()).limit(max(300, threshold * 200))
+    ).all()
+    if not rows:
+        return {}
+
+    batches: dict[str, list[ProbeResult]] = {}
+    for row in rows:
+        if row.batch_id in batches:
+            batches[row.batch_id].append(row)
+        elif len(batches) < threshold:
+            batches[row.batch_id] = [row]
+        else:
+            break
+    if len(batches) < threshold:
+        return {}
+
+    latest = next(iter(batches.values()))
+    failing: dict[str, dict] = {}
+    skip = skip_addresses(db)
+    for address in {row.address for row in latest if row.address}:
+        if address in skip:
+            continue
+        chain: list[ProbeResult] = []
+        for batch in batches.values():
+            row = next((item for item in batch
+                        if item.address == address and item.kind == "tcp"), None)
+            if row is None:
+                chain = []
+                break
+            chain.append(row)
+        if len(chain) < threshold:
+            continue
+        verdicts = {row.verdict for row in chain}
+        if verdicts & {"available", "unknown"}:
+            continue
+        if not verdicts & {"down", "suspected_block", "local_blackout"}:
+            continue
+        head = chain[0]
+        failing[address] = {
+            "address": address,
+            "rf_fails": len(chain),
+            "verdict": head.verdict or "unknown",
+            "detail": head.detail,
+            "port": head.port,
+            "checked_at": head.created_at.isoformat(timespec="seconds")
+            if head.created_at else "",
+        }
+    return failing
 
 
 # ── адреса и прогон ──────────────────────────────────────────────────────────
@@ -573,6 +756,16 @@ async def run(db: Session, address: str = "") -> dict:
     async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=15.0),
                                  follow_redirects=True) as client:
 
+        # Контрольный замер до всего остального: если эталон с тех же узлов РФ
+        # не открывается, провалы адресов — это глушение сети (белые списки), а
+        # не смерть IP. Признак передаём в decide() и в уведомления.
+        canary: dict | None = None
+        if _bool(settings, "rf_probe_canary", True):
+            canary = await canary_probe(client, settings, locations, nodes,
+                                        max(1, min(3, samples)), state)
+            _save_canary(db, canary)
+        blackout = bool(canary and canary.get("status") == "down")
+
         async def one(item: dict) -> dict:
             target, port = item["address"], int(item["port"])
             async with semaphore:
@@ -584,7 +777,7 @@ async def run(db: Session, address: str = "") -> dict:
                 if check_http and port in TLS_PORTS and tcp is not None and tcp.ok:
                     http = await measure(client, "http", target, port, settings,
                                          locations, nodes, min(2, samples), state)
-            verdict, reason = decide(tcp, http, port)
+            verdict, reason = decide(tcp, http, port, blackout)
             return {"address": target, "port": port, "verdict": verdict,
                     "reason": reason, "tcp": tcp, "http": http}
 
@@ -634,10 +827,15 @@ async def run(db: Session, address: str = "") -> dict:
 
     log.info("детекция РФ: %s адресов — %s", len(results),
              ", ".join(f"{item['address']}={item['verdict']}" for item in results)[:400])
+    if blackout:
+        log.warning("детекция РФ: контрольный замер не прошёл — похоже на локальное "
+                    "глушение/белые списки (%s)", (canary or {}).get("detail", "")[:160])
     return {
         "batch_id": batch_id,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "count": len(results),
+        "canary": canary,
+        "blackout": blackout,
         "items": [_public(item) for item in results],
     }
 

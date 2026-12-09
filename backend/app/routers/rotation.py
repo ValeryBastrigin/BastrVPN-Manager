@@ -11,11 +11,14 @@ from sqlmodel import Session, select
 
 from ..db import get_session
 from ..deps import get_current_admin
-from ..models import RotationLog
+from ..models import RotationLog, ServerNode
 from ..services import checks
+from ..services import notifications
 from ..services import ownership
 from ..services import replace as replace_service
+from ..services import rfprobe
 from ..services import rotation as rotation_service
+from ..services import rotation_policy as policy
 from ..services import settings_store
 from ..services.logbus import bus
 from ..services.providers.base import ProviderError
@@ -37,10 +40,87 @@ def providers(db: Session = Depends(get_session)) -> dict:
     settings = settings_store.get_all(db)
     return {
         "providers": describe(settings),
-        "strategy": settings.get("rotation_strategy", "change_ip"),
+        "strategy": settings.get("rotation_strategy", "auto"),
         "auto": settings_store.get_bool(db, "rotation_auto"),
         "daily_limit": settings_store.get_int(db, "rotation_daily_limit", 3),
     }
+
+
+# ── свитчи нод, стратегии и статистика ──────────────────────────────────────
+
+class TargetIn(BaseModel):
+    address: str
+    auto_rotation: bool
+    strategy: str = ""
+
+
+@router.get("/policy")
+def policy_view(db: Session = Depends(get_session)) -> dict:
+    """Кто и как ротируется: стратегии по провайдерам, пороги, авто-режим."""
+    return {"policy": policy.policy_snapshot(db), "targets": policy.list_targets(db)}
+
+
+@router.get("/targets")
+def targets(db: Session = Depends(get_session)) -> dict:
+    """Состояние свитчей «нода на авторотации» (выключенных может не быть)."""
+    return {"targets": policy.list_targets(db)}
+
+
+@router.post("/targets")
+def set_target(payload: TargetIn, db: Session = Depends(get_session)) -> dict:
+    """Переключить ноду: выключенную авторотация не трогает.
+
+    Событие пишется в ленту «Уведомления»: переключение — это изменение
+    политики, о нём надо знать при разборе инцидента.
+    """
+    try:
+        row = policy.set_enabled(db, payload.address, payload.auto_rotation,
+                                 payload.strategy)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    node = db.exec(select(ServerNode).where(ServerNode.ip == payload.address)).first()
+    state = "включена" if payload.auto_rotation else "снята"
+    notifications.record(
+        db, kind="info", severity="ok" if payload.auto_rotation else "warn",
+        title=f"Авторотация {state}: {payload.address}",
+        body="\n".join(filter(None, [
+            (f"Нода: {node.name} · {node.provider} #{node.provider_server_id}"
+             if node and node.provider else ""),
+            "Движок сменит IP сам при серии провалов."
+            if payload.auto_rotation else
+            "Ротация этой ноды теперь только вручную (кнопка «Заменить»).",
+        ])),
+        details={"auto_rotation": payload.auto_rotation,
+                 "strategy": row.get("strategy") or ""},
+        address=payload.address,
+        provider=node.provider if node else "",
+        provider_server_id=str(node.provider_server_id) if node else "",
+    )
+    return {"target": row, "policy": policy.policy_snapshot(db)}
+
+
+@router.get("/stats")
+def stats(days: int = 30, db: Session = Depends(get_session)) -> dict:
+    """Статистика авторотации: ротации, пропуски и их причины."""
+    return {
+        "stats": policy.stats(db, days),
+        "policy": policy.policy_snapshot(db),
+        "canary": rfprobe.canary_cached(db, 60 * 24),
+    }
+
+
+@router.post("/canary")
+async def canary(db: Session = Depends(get_session)) -> dict:
+    """Ручной контрольный замер: жив ли эталон глазами узлов РФ."""
+    settings = settings_store.get_all(db)
+    try:
+        result = await rfprobe.canary_refresh(db, settings, force=True)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"контрольный замер: {exc}") from exc
+    if result is None:
+        raise HTTPException(status_code=400,
+                            detail="контрольный замер выключен в настройках")
+    return {"canary": result}
 
 
 @router.get("/providers/{key}/servers")

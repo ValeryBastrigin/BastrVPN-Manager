@@ -93,6 +93,54 @@ class RotationLog(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow)
 
 
+class RotationTarget(SQLModel, table=True):
+    """Политика ротации по адресу из подписки — свитч «нода на авторотации».
+
+    Раньше тумблер в чекере жил в localStorage и на бэкенд не попадал: ротация
+    его не видела. Здесь состояние принадлежит серверу, поэтому авто-ротация
+    уважает выключенные ноды, а переключатель переживает перезагрузку браузера.
+
+    `strategy` — необязательное переопределение: пусто = стратегия провайдера
+    (Aeza/Hostes — recreate, Timeweb — change_ip).
+    """
+
+    address: str = Field(primary_key=True)
+    auto_rotation: bool = Field(default=True)
+    strategy: str = ""
+    provider: str = ""
+    provider_server_id: str = ""
+    note: str = Field(default="", sa_column=Column(Text, default=""))
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class RotationStat(SQLModel, table=True):
+    """Статистика авторотации: каждое решение движка, включая пропуски.
+
+    Нужна, чтобы через месяц ответить на вопросы «сколько раз ротировали»,
+    «сколько раз пожалели» (локальное глушение/белые списки) и «по какому
+    триггеру» — без раскопок в логах контейнера.
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    address: str = ""
+    provider: str = ""
+    provider_server_id: str = ""
+    strategy: str = ""
+    # checker — серия провалов туннеля, rf — серия провалов из РФ, manual — оператор.
+    trigger: str = "checker"
+    # rotated — ротация выполнена, skipped — решено не трогать, error — упало.
+    status: str = "rotated"
+    # Короткий код причины: checker_fails | rf_block | auto_off | local_blackout | …
+    reason: str = ""
+    detail: str = Field(default="", sa_column=Column(Text, default=""))
+    verdict: str = ""
+    canary: str = ""
+    fails: int = 0
+    rf_fails: int = 0
+    duration_ms: int = 0
+    created_at: datetime = Field(default_factory=utcnow)
+
+
 class Notification(SQLModel, table=True):
     """Событие для страницы «Уведомления»: замена IP, блокировка, ошибка.
 
