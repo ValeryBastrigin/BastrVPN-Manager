@@ -540,6 +540,17 @@ async def run(db: Session, address: str = "") -> dict:
     if not settings_store.get_bool(db, "rf_probe_enabled"):
         return {"skipped": "детекция РФ выключена в настройках", "count": 0, "items": []}
 
+    if not address:
+        # Таблица `servernode` хранит историю развёрнутых машин и не знает, что
+        # ноду убрали из Marzban. Без сверки детекция меряет IP машин, которых
+        # уже нет, и показывает их как «недоступные».
+        from . import nodes_sync  # локально: deploy тянет asyncssh
+
+        try:
+            await nodes_sync.reconcile(db, settings)
+        except Exception:  # noqa: BLE001
+            log.exception("детекция РФ: не удалось сверить ноды с Marzban")
+
     items = targets(db, address)
     if not items:
         return {"skipped": "нет адресов для детекции", "count": 0, "items": []}

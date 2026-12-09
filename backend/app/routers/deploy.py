@@ -13,7 +13,7 @@ from sqlmodel import Session, select
 from ..db import get_session
 from ..deps import get_current_admin
 from ..models import ServerNode
-from ..services import settings_store
+from ..services import nodes_sync, settings_store
 from ..services.deploy import JOBS, DeployJob, marzban_client, run_deploy
 from ..services.logbus import bus
 
@@ -104,7 +104,13 @@ async def deploy_events(job_id: str, request: Request) -> StreamingResponse:
 
 
 @router.get("/servers")
-def list_servers(db: Session = Depends(get_session)) -> dict:
+async def list_servers(db: Session = Depends(get_session)) -> dict:
+    # Сверка с Marzban при каждом открытии списка: ноды, удалённые в мастер-панели,
+    # иначе висят «connected» и попадают в замеры детекции РФ.
+    try:
+        await nodes_sync.reconcile(db)
+    except Exception:  # noqa: BLE001
+        pass
     rows = db.exec(select(ServerNode).order_by(ServerNode.id.desc())).all()
     return {"servers": [row.model_dump() for row in rows]}
 
