@@ -67,6 +67,12 @@ def find_ip(payload, depth: int = 0) -> str:
 class HostProvider:
     key = "base"
     label = "Base"
+    # Как панель «заменяет» машину у этого провайдера:
+    #   "change_ip" — у живой машины можно получить другой адрес (Hostes/OneDash);
+    #   "recreate"  — адрес у существующей машины не поменять (Aeza, Timeweb),
+    #                 поэтому пайп удаляет её и заказывает такую же новую.
+    # Кнопка «Заменить» читает этот флаг, чтобы не гадать по ключу провайдера.
+    replace_strategy = "change_ip"
 
     def __init__(self, settings: dict) -> None:
         self.s = settings
@@ -94,6 +100,24 @@ class HostProvider:
 
     async def delete_server(self, server_id: str) -> dict:
         raise NotImplementedError(f"{self.label}: удаление не реализовано")
+
+    async def find_server_by_ip(self, ip: str) -> ProviderServer | None:
+        """Живой сервер с этим адресом — для восстановления устаревшей привязки.
+
+        Провайдер может пересоздать машину под тем же IP (освободившийся адрес
+        возвращается в пул): тогда в базе остаётся id уже удалённого сервиса, и
+        следующая замена падает на «сервис в недопустимом статусе».
+        """
+        if not ip:
+            return None
+        try:
+            servers = await self.list_servers()
+        except ProviderError:
+            return None
+        for item in servers:
+            if item.ip == ip and str(item.status or "").lower() not in {"deleted", "removed"}:
+                return item
+        return None
 
     async def change_ip(self, server_id: str) -> dict:
         raise NotImplementedError(f"{self.label}: смена IP не реализована")

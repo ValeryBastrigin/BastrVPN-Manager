@@ -4,6 +4,8 @@ __pycache__/
 data/
 .tmp/
 .env
+# Комплект для переноса на сервер: внутри .env.server и снапшот базы с секретами
+deploy/
 node_modules/
 frontend/dist/
 .vite/

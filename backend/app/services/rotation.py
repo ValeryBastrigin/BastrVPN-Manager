@@ -134,6 +134,54 @@ def _node_for_ip(db: Session, ip: str) -> ServerNode | None:
     return db.exec(select(ServerNode).where(ServerNode.ip == ip)).first()
 
 
+async def rebind_stale_binding(db: Session, provider, node: ServerNode) -> str:
+    """Освежить `provider_server_id`, если сервис в базе уже пересоздан.
+
+    Провайдер может выдать тот же самый IP новой машине (Aeza отпускает адрес
+    и возвращает его в пул), а в базе остаётся id удалённого сервиса. Тогда
+    удаление падает с «Service is in an invalid status», хотя машина живая —
+    панель просто смотрит не на тот сервис. Ищем активный сервис по IP.
+
+    Возвращает текст для журнала ("" — привязка верна и трогать нечего).
+    """
+    server_id = str(node.provider_server_id or "")
+    if not server_id or not node.ip:
+        return ""
+    details = getattr(provider, "server_details", None)
+    if not callable(details):
+        return ""
+    state = ""
+    try:
+        data = await details(server_id)
+        state = str((data or {}).get("status") or "").lower()
+    except ProviderError as exc:
+        log.info("%s #%s: карточка сервиса недоступна (%s)", provider.key, server_id, exc)
+        return ""
+    if state not in {"deleted", "removed"}:
+        # Статус рабочий (active/installing/…) или пустой — привязка не наша забота.
+        return ""
+    fresh = await provider.find_server_by_ip(node.ip)
+    if fresh is None:
+        # Машины нет и адрес в аккаунте никому не принадлежит: ротация такой
+        # ноды означала бы заказ новой машины «вслепую» — это решает оператор.
+        raise ProviderError(
+            f"{provider.label}: сервис #{server_id} в статусе «{state}», а активной "
+            f"машины с IP {node.ip} в аккаунте нет — нода мертва. Пересоздайте её "
+            "через «Автоноду» или удалите запись: ротация невозможна."
+        )
+    if fresh.id == server_id:
+        return ""
+    node.provider_server_id = fresh.id
+    if node.status == "error":
+        node.status = "connected"
+    db.add(node)
+    db.commit()
+    log.warning("нода %s: привязка #%s (%s) → #%s по IP %s",
+                node.name, server_id, state or "нет в аккаунте", fresh.id, node.ip)
+    return (f"привязка обновлена: #{server_id} ({state or 'нет в аккаунте'}) → "
+            f"#{fresh.id} по IP {node.ip}")
+
+
 async def _wait_new_ip(provider, server_id: str, old_ip: str,
                        timeout: float = 180.0) -> str:
     """Провайдер меняет IP не мгновенно: ждём, пока в списке появится другой.
@@ -216,8 +264,13 @@ def guard_report(db: Session) -> dict:
 
 async def execute(provider_key: str, server_id: str, db: Session, settings: dict,
                   strategy: str | None = None) -> dict:
-    strategy = strategy or settings.get("rotation_strategy") or "change_ip"
     provider = get_provider(provider_key, settings)
+    # Провайдер, который не умеет менять адрес живой машине (Aeza), идёт
+    # пересозданием: иначе пайп упадёт на «IP не изменился». Timeweb умеет —
+    # у него floating IPv4 меняется у живой машины.
+    if not strategy:
+        strategy = ("recreate" if getattr(provider, "replace_strategy", "change_ip") == "recreate"
+                    else (settings.get("rotation_strategy") or "change_ip"))
     if not provider.configured:
         raise ProviderError(f"{provider.label}: не задан API-ключ")
     _guard(db, settings, provider_key, server_id)
@@ -268,11 +321,18 @@ async def execute(provider_key: str, server_id: str, db: Session, settings: dict
             return {"status": "done", "old_ip": old_ip, "new_ip": new_ip,
                     "provider": provider_key, "hosts": hosts,
                     "details": {key: result.get(key) for key in
-                                ("charged", "ips", "price_checked", "currency")
+                                ("charged", "ips", "price_checked", "currency",
+                                 "released", "kept_old")
                                 if result.get(key) is not None}}
 
         # Заказ новой машины — платная операция, а удаление идёт первым: без
         # проверки цены и баланса нехватка денег оставила бы проект без сервера.
+        node_for_rebind = _node_for_ip(db, old_ip)
+        if node_for_rebind is not None:
+            rebound = await rebind_stale_binding(db, provider, node_for_rebind)
+            if rebound:
+                log.info("ротация %s: %s", provider.key, rebound)
+                server_id = node_for_rebind.provider_server_id or server_id
         config = None
         load_config = getattr(provider, "server_config", None)
         if callable(load_config):

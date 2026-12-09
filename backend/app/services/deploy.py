@@ -81,6 +81,12 @@ timeout 3 bash -c "</dev/tcp/smtp.gmail.com/25" 2>/dev/null && echo "WARNING: Po
 SETUP_NODE_PATH = "/root/setup-node.sh"
 SETUP_NODE_MARK = "BSTVPN_SETUP_NODE_EOF"
 
+# Куда нода ждёт сертификат панели. Свежий `marzban-node.sh` кладёт его в
+# cert.pem (`SSL_CLIENT_CERT_FILE` в docker-compose), образы постарше читают
+# ssl_client_cert.pem — пишем оба имени, какой бы образ ни поднялся.
+NODE_DATA_DIR = "/var/lib/marzban-node"
+NODE_CERT_NAMES = ("cert.pem", "ssl_client_cert.pem")
+
 
 def setup_node_command() -> str:
     """Команда для DeployJob: записать setup-node.sh и запустить его.
@@ -205,6 +211,33 @@ async def _write_remote(conn: asyncssh.SSHClientConnection, path: str, content: 
     result = await conn.run(script, check=False)
     if result.exit_status != 0:
         raise RuntimeError(f"не удалось записать {path}: {result.stderr}")
+
+
+async def _write_node_certificate(conn: asyncssh.SSHClientConnection, job: DeployJob,
+                                  cert: str) -> bool:
+    """Положить сертификат панели в каталог данных ноды.
+
+    Раньше здесь был прямой `cat > /var/lib/marzban-node/ssl_client_cert.pem`, и
+    на машине, где установщик не дошёл до `mkdir -p` (сорвался на вопросе про
+    порт), шаг падал с «No such file or directory» — пайп обрывался уже после
+    установки ноды. Теперь каталог создаём сами, пишем оба имени файла (свежий
+    `marzban-node.sh` читает cert.pem) и не считаем неудачу фатальной:
+    установщик мог сохранить сертификат сам.
+    """
+    await conn.run(f"mkdir -p {shlex.quote(NODE_DATA_DIR)}", check=False)
+    written: list[str] = []
+    for name in NODE_CERT_NAMES:
+        try:
+            await _write_remote(conn, f"{NODE_DATA_DIR}/{name}", cert + "\n")
+            written.append(name)
+        except RuntimeError as exc:
+            log(job, f"! {exc}")
+    if written:
+        log(job, f"сертификат записан: {', '.join(written)} ({len(cert)} байт)")
+        return True
+    log(job, "! сертификат не записан — нода не авторизуется в панели; "
+             f"проверьте {NODE_DATA_DIR} на машине вручную")
+    return False
 
 
 async def _fetch_certificate(settings: dict) -> str:
@@ -461,8 +494,7 @@ async def _run(job: DeployJob, settings: dict) -> None:
         )
         if cert:
             # страховка: если установщик не спросил сертификат, кладём файл сами
-            await _write_remote(conn, "/var/lib/marzban-node/ssl_client_cert.pem", cert + "\n")
-            log(job, f"сертификат записан ({len(cert)} байт)")
+            await _write_node_certificate(conn, job, cert)
         else:
             log(job, "! сертификат не получен — нода не сможет авторизоваться в панели")
         if code != 0:
@@ -512,6 +544,18 @@ async def _run(job: DeployJob, settings: dict) -> None:
         )
         state_text = (state.stdout or "").strip()
         log(job, "состояние ноды:\n" + (state_text or "<пусто>"))
+        # Сертификат и конфиг живут в volume ноды: если их не видно изнутри
+        # контейнера, панель покажет это сразу, а не «нода не подключается».
+        files = await conn.run(
+            "docker exec marzban-node sh -c 'ls -l /var/lib/marzban-node' 2>/dev/null || true",
+            check=False,
+        )
+        listing = (files.stdout or "").strip()
+        if listing:
+            log(job, "файлы ноды:\n" + listing)
+        elif cert:
+            log(job, f"! {NODE_DATA_DIR} внутри контейнера пуст — "
+                     "сертификат не попал в volume ноды")
         job.installed = "NODE_CONTAINER_UP" in state_text or "NODE_SERVICE_ACTIVE" in state_text
         if not job.installed:
             raise RuntimeError(

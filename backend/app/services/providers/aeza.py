@@ -12,6 +12,8 @@ import asyncio
 import json
 import time
 
+import httpx
+
 from .base import HostProvider, ProviderError, ProviderServer, find_ip
 
 # Ошибки Aeza — JSON вида
@@ -48,12 +50,21 @@ def _describe_http(action: str, status: int, text: str) -> str:
         return (f"Aeza: {action}: лимит провайдера исчерпан ({kind or code}{tail}): "
                 f"{data.get('message') or 'повторите позже'}. Деньги не списаны.")
     message = str(data.get("message") or code or "").strip()
+    if status == 400 and "invalid status" in message.lower():
+        # Сервис уже удалён (Aeza держит карточку в статусе `deleted`) или
+        # приостановлен. Для оператора важнее подсказка, что делать.
+        return (f"Aeza: {action}: сервис в недопустимом статусе (уже удалён или "
+                f"приостановлен) — проверьте привязку ноды в «Автоноде». "
+                f"Ответ API: {message}")
     return f"Aeza: {action} — HTTP {status}: {message or text[:200]}"
 
 
 class AezaProvider(HostProvider):
     key = "aeza"
     label = "Aeza"
+    # IP у живой машины меняется только платной операцией с суточным лимитом,
+    # поэтому «Заменить» = удалить и заказать новую.
+    replace_strategy = "recreate"
 
     def _base(self) -> str:
         return (self.s.get("aeza_base_url") or "https://my.aeza.net/api/v2").strip()
@@ -84,16 +95,43 @@ class AezaProvider(HostProvider):
         return servers
 
     async def delete_server(self, server_id: str) -> dict:
-        """Удалить сервис: сначала правильный DELETE, затем старый способ «командой»."""
+        """Удалить сервис: сначала правильный DELETE, затем старый способ «командой».
+
+        Aeza оставляет карточку удалённого сервиса со статусом `deleted`, а
+        повторный DELETE отвечает 400 «Service is in an invalid status». Машины
+        уже нет и место в лимите освобождено, поэтому это не ошибка пайпа —
+        сообщаем «уже удалён» и идём заказывать новую.
+        """
         if not self.configured:
             raise ProviderError("Aeza: не задан API-ключ")
         async with self.client(self._base(), self._headers()) as client:
+            card = None
+            try:
+                card = await client.get(f"/services/{server_id}")
+            except httpx.HTTPError:
+                card = None
+            if card is not None:
+                if card.status_code == 404:
+                    return {"status": 404, "deleted": True,
+                            "body": "сервис не найден — уже удалён"}
+                if card.status_code < 400:
+                    try:
+                        state = str((card.json() or {}).get("status") or "").lower()
+                    except ValueError:
+                        state = ""
+                    if state in {"deleted", "removed"}:
+                        return {"status": card.status_code, "deleted": True,
+                                "body": f"сервис уже удалён (статус {state})"}
+
             resp = await client.delete(f"/services/{server_id}")
             if resp.status_code in (404, 405):
                 command = (self.s.get("aeza_delete_command") or "delete").strip()
                 resp = await client.post(f"/services/{server_id}/command/{command}", json="")
-        if resp.status_code >= 400:
-            raise ProviderError(_describe_http("удаление", resp.status_code, resp.text))
+            if resp.status_code == 400 and "invalid status" in resp.text.lower():
+                return {"status": resp.status_code, "deleted": True,
+                        "body": resp.text[:300]}
+            if resp.status_code >= 400:
+                raise ProviderError(_describe_http("удаление", resp.status_code, resp.text))
         return {"status": resp.status_code, "body": resp.text[:300]}
 
     async def wait_gone(self, server_id: str, timeout: float = 900.0) -> bool:

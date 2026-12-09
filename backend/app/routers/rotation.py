@@ -77,8 +77,11 @@ async def provider_servers(key: str, db: Session = Depends(get_session)) -> dict
 @router.post("/plan")
 async def plan(payload: ExecuteIn, db: Session = Depends(get_session)) -> dict:
     settings = settings_store.get_all(db)
-    strategy = payload.strategy or settings.get("rotation_strategy", "change_ip")
     provider = get_provider(payload.provider, settings)
+    preferred = getattr(provider, "replace_strategy", "change_ip")
+    strategy = payload.strategy or (
+        "recreate" if preferred == "recreate"
+        else settings.get("rotation_strategy", "change_ip"))
     try:
         servers = await provider.list_servers()
     except ProviderError as exc:
@@ -90,6 +93,9 @@ async def plan(payload: ExecuteIn, db: Session = Depends(get_session)) -> dict:
         "provider": payload.provider,
         "server": target.as_dict(),
         "strategy": strategy,
+        # UI подписывает кнопку: у этих хостеров адрес живой машины не поменять,
+        # поэтому «замена» = удалить машину и заказать такую же новую.
+        "replace_strategy": preferred,
         "steps": [
             f"проверка лимитов ({settings_store.get_int(db, 'rotation_daily_limit', 3)}/сутки)",
             "смена IP у сервера" if strategy == "change_ip" else "удаление сервера + заказ нового",

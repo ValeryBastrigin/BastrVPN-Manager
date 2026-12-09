@@ -30,5 +30,8 @@ def describe(settings: dict) -> list[dict]:
             "key": key,
             "label": cls.label,
             "configured": provider.configured,
+            # Как панель заменяет машину: change_ip (живой IP) или recreate
+            # (удалить и заказать новую) — от этого зависит текст кнопки.
+            "replace_strategy": getattr(cls, "replace_strategy", "change_ip"),
         })
     return result

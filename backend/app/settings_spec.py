@@ -220,6 +220,39 @@ _SPEC: list[dict] = [
              'будут отклонены, такие машины заказываются в кабинете и в панели '
              'не видны (HOURLY_NOT_SUPPORTED). Перед заказом панель сверяет '
              'цену тарифа с балансом.'},
+    # ── Hostes: кабинет (почасовые машины) ──────────────────────────────────
+    {"key": "hostes_cabinet_base_url", "group": "Хостинги", "type": "text",
+     "label": "Hostes: API кабинета", "default": "https://my.hostes.io/api/v1",
+     "help": "Внутренний API my.hostes.io: Public API почасовые машины не отдаёт "
+             "и не создаёт, а кабинет умеет (POST /services/vps/create с "
+             "billingMode=hourly). Только для чтения списка и заказа."},
+    {"key": "hostes_account_email", "group": "Хостинги", "type": "text",
+     "label": "Hostes: e-mail кабинета", "default": "",
+     "help": "Логин my.hostes.io — по нему панель получает токен кабинета "
+             "(POST /auth/login)."},
+    {"key": "hostes_account_password", "group": "Хостинги", "type": "secret",
+     "label": "Hostes: пароль кабинета", "default": "",
+     "help": "Нужен для входа в кабинет и для удаления машины: "
+             "DELETE /services/vps/{id} требует пароль аккаунта."},
+    {"key": "hostes_hourly_location", "group": "Хостинги", "type": "text",
+     "label": "Hostes: локация почасовых машин", "default": "de",
+     "help": "slug из каталога кабинета: de, pl, nl…"},
+    {"key": "hostes_hourly_hours", "group": "Хостинги", "type": "number",
+     "label": "Hostes: часов оплачивать", "default": "1",
+     "help": "1…24. Столько часов списывается при заказе машины: при "
+             "пересоздании хватает часа, продление — в кабинете."},
+    {"key": "hostes_hourly_cpu", "group": "Хостинги", "type": "number",
+     "label": "Hostes: ядер у новой машины", "default": "1"},
+    {"key": "hostes_hourly_ram", "group": "Хостинги", "type": "number",
+     "label": "Hostes: RAM (ГБ) у новой машины", "default": "1"},
+    {"key": "hostes_hourly_disk", "group": "Хостинги", "type": "number",
+     "label": "Hostes: диск (ГБ) у новой машины", "default": "10",
+     "help": "1/1/10 — минимальный конструктор: $0.06 в час (у тарифа T1 — "
+             "$0.10). Нода Marzban на такой машине работает."},
+    {"key": "hostes_hourly_os", "group": "Хостинги", "type": "text",
+     "label": "Hostes: ОС новой машины", "default": "Ubuntu 24.04",
+     "help": "Имя из каталога /catalog/os; при пересоздании берётся ОС "
+             "удаляемой машины, это значение — запасное."},
     {"key": "onedash_api_key", "group": "Хостинги", "type": "secret",
      "label": "OneDash: API-ключ", "default": ""},
     {"key": "onedash_base_url", "group": "Хостинги", "type": "text",
@@ -265,10 +298,11 @@ _SPEC: list[dict] = [
      "label": "Timeweb: DDoS-защита (L3/L4)", "default": "false",
      "help": "Включается только при создании сервера (изменить потом нельзя)."},
     {"key": "timeweb_delete_extra_ips", "group": "Хостинги", "type": "bool",
-     "label": "Timeweb: снимать лишние IP при смене", "default": "true",
-     "help": "Timeweb не даёт удалить основной адрес: «смена IP» = покупка "
-             "дополнительного IPv4, на который переезжает нода. Лишние адреса прошлых "
-             "ротаций панель снимает, чтобы не платить за них."},
+     "label": "Timeweb: удалять прежний IPv4 при смене", "default": "true",
+     "help": "Публичный IPv4 у Timeweb — отдельная сущность аккаунта (/floating-ips): "
+             "новый адрес привязывается к машине, старый отвязывается и удаляется, "
+             "поэтому смена не пересоздаёт ноду и не копит платные адреса. Если "
+             "выключить — старый адрес останется на машине."},
     {"key": "timeweb_comment", "group": "Хостинги", "type": "text",
      "label": "Timeweb: комментарий сервера", "default": "BastrVPN",
      "help": "Виден в кабинете Timeweb Cloud — по нему удобно находить машины панели."},

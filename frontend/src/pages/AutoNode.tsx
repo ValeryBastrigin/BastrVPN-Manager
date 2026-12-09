@@ -30,6 +30,11 @@ function statusBadge(status?: string) {
 export default function AutoNode() {
   const [form, setForm] = useState({ ip: "", username: "root", password: "" });
   const [command, setCommand] = useState(DEFAULT_COMMAND);
+  // Что реально лежит в настройках: сравнение с полем показывает, сохранена ли
+  // команда (после F5 страница подставит именно сохранённое значение).
+  const [savedCommand, setSavedCommand] = useState(DEFAULT_COMMAND);
+  const [savingCommand, setSavingCommand] = useState(false);
+  const [commandNote, setCommandNote] = useState("");
   const [certificate, setCertificate] = useState("");
   const [job, setJob] = useState<Job | null>(null);
   const [log, setLog] = useState<string[]>([]);
@@ -55,8 +60,9 @@ export default function AutoNode() {
       const data = await api.settings();
       const byKey: Record<string, SettingsField> = {};
       data.fields.forEach((field) => (byKey[field.key] = field));
-      const savedCommand = (byKey.deploy_command?.value || "").trim();
-      if (savedCommand) setCommand(savedCommand);
+      const saved = (byKey.deploy_command?.value || "").trim() || DEFAULT_COMMAND;
+      setCommand(saved);
+      setSavedCommand(saved);
       const savedCert = (byKey.deploy_certificate?.value || "").trim();
       if (savedCert) setCertificate((prev) => prev || savedCert);
     } catch {
@@ -80,6 +86,31 @@ export default function AutoNode() {
       setNodes((await api.marzbanNodes()).nodes);
     } catch {
       /* Marzban недоступен */
+    }
+  }
+
+  async function saveCommand() {
+    // Команда уходит в настройки панели (Автонода → Команда развёртывания), а не
+    // в запуск: сохранённое подхватится при следующем открытии страницы и в
+    // развёртываниях, где команда не передана явно.
+    const value = command.trim();
+    if (!value) {
+      setError("Команда установки пустая: впишите команду перед сохранением");
+      setCommandNote("");
+      return;
+    }
+    setSavingCommand(true);
+    setError("");
+    setCommandNote("");
+    try {
+      await api.saveSettings({ deploy_command: value });
+      setCommand(value);
+      setSavedCommand(value);
+      setCommandNote("сохранено — команда будет выполняться при следующих развёртываниях");
+    } catch (err: any) {
+      setError(err.message || "Не удалось сохранить команду");
+    } finally {
+      setSavingCommand(false);
     }
   }
 
@@ -189,8 +220,37 @@ export default function AutoNode() {
           <textarea
             rows={3}
             value={command}
-            onChange={(e) => setCommand(e.target.value)}
+            onChange={(e) => {
+              setCommand(e.target.value);
+              setCommandNote("");
+            }}
           />
+          <div className="row" style={{ marginTop: 8 }}>
+            <button
+              className="btn ghost sm"
+              type="button"
+              onClick={saveCommand}
+              disabled={savingCommand || busy}
+              title="Запомнить команду в настройках панели (Автонода → Команда развёртывания)"
+            >
+              {savingCommand ? "Сохраняю…" : "Сохранить команду"}
+            </button>
+            <button
+              className="btn ghost sm"
+              type="button"
+              disabled={savingCommand || busy}
+              onClick={() => {
+                setCommand(DEFAULT_COMMAND);
+                setCommandNote("вернул стандартную — нажмите «Сохранить команду», чтобы запомнить");
+              }}
+            >
+              Сбросить
+            </button>
+            {commandNote && <span className="muted small">{commandNote}</span>}
+            {!commandNote && command.trim() !== savedCommand && (
+              <span className="muted small">есть несохранённые изменения</span>
+            )}
+          </div>
         </div>
         <div className="field" style={{ marginTop: 12 }}>
           <label>Сертификат панели (вставляется на вопрос установщика)</label>

@@ -267,9 +267,11 @@ class MarzbanClient:
         return await self.wait_connected(node_id, timeout=timeout, interval=interval)
 
     async def wait_connected(self, node_id: int, timeout: float = 120.0,
-                             interval: float = 4.0, on_log=None) -> dict:
+                             interval: float = 4.0, on_log=None,
+                             retries: int = 3) -> dict:
         deadline = time.time() + timeout
         last: dict = {}
+        reconnects = 0
         while time.time() < deadline:
             for node in await self.list_nodes():
                 if node.get("id") == node_id:
@@ -281,6 +283,25 @@ class MarzbanClient:
             if status == "connected":
                 return last
             if status == "error":
-                raise MarzbanError(f"нода #{node_id} в статусе error: {last.get('message', '')}")
+                # Мастер мог один раз не дождаться ноды: контейнер ещё тянул
+                # образ, машина грузилась или держалась сессия со старым адресом.
+                # Раньше первая же `error` обрывала замену («[Errno 110] Connection
+                # timed out» при живых портах) — теперь переподключаемся.
+                message = str(last.get("message") or "")
+                if reconnects >= retries:
+                    raise MarzbanError(
+                        f"нода #{node_id} в статусе error: {message}")
+                reconnects += 1
+                if on_log:
+                    on_log(f"marzban: нода #{node_id} error ({message}) — "
+                           f"переподключение {reconnects}/{retries}")
+                try:
+                    await self.reconnect_node(node_id)
+                except MarzbanError as exc:
+                    if on_log:
+                        on_log(f"marzban: reconnect не отправлен: {exc}")
+                last = {}
+                await asyncio.sleep(interval)
+                continue
             await asyncio.sleep(interval)
         raise MarzbanError(f"нода #{node_id} не подключилась за {int(timeout)} с")

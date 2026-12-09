@@ -6,11 +6,13 @@
 стратегия «заменить» (удалить → заказать новую) стоит примерно час работы
 машины, а не месяц вперёд, как у Hostes и 4vps.
 
-Смена адреса: `POST /servers/{id}/ips {"type": "ipv4"}` выдаёт дополнительный
-публичный IPv4 и сразу возвращает его в `server_ip.ip`. Основной адрес Timeweb
-удалять не даёт (`is_main`), поэтому «смена IP» работает как у Hostes: покупаем
-новый адрес и переключаем ноду на него. Дополнительные адреса прошлых ротаций
-при этом снимаем, чтобы они не копились и не тарифицировались.
+Смена адреса: публичный IPv4 у Timeweb — отдельная сущность аккаунта
+(`/floating-ips`), её можно привязать к серверу и отвязать обратно. Проверено на
+живой машине: `POST /floating-ips` + `POST /floating-ips/{id}/bind` выдаёт второй
+адрес, и он сразу принимает входящие (SSH и порт ноды), поэтому «Заменить» меняет
+IP без пересоздания машины: новый адрес встаёт на место старого, старый
+отвязывается и удаляется. Через `/servers/{id}/ips` так сделать нельзя — Timeweb
+не даёт удалить основной (`is_main`) адрес сервера.
 
 Документации в открытом виде нет (Redoc на сайте закрыт), схема сверена с
 официальным CLI `timeweb-cloud/twc` (`twc/api/client.py`, `commands/server.py`)
@@ -49,6 +51,17 @@ def _int(value) -> int:
 class TimewebProvider(HostProvider):
     key = "timeweb"
     label = "Timeweb"
+    # Публичный IPv4 — отдельная сущность аккаунта: новый адрес привязывается к
+    # машине, старый отвязывается и удаляется. Машину и ноду пересоздавать не
+    # нужно (проверено на живой машине), поэтому «Заменить» = смена адреса.
+    replace_strategy = "change_ip"
+
+    def __init__(self, settings: dict) -> None:
+        super().__init__(settings)
+        # root-пароль Timeweb отдаёт только в ответе на создание сервера, а
+        # «Автоноде» он нужен для SSH уже после того, как машина поднялась.
+        self._root_pass = ""
+        self._presets: list[dict] = []
 
     # ── низкий уровень ──────────────────────────────────────────────────
     def _base(self) -> str:
@@ -186,12 +199,16 @@ class TimewebProvider(HostProvider):
 
     async def presets(self) -> list[dict]:
         """Каталог тарифов: id, location, cpu, ram (МБ), disk (МБ), price (₽/мес)."""
+        if self._presets:
+            return self._presets
         if not self.configured:
             raise ProviderError("Timeweb: не задан API-ключ")
         async with self.client(self._base(), self._headers()) as client:
             resp = await client.get("/presets/servers")
         data = self._check(resp, "каталог тарифов")
-        return [row for row in (data.get("server_presets") or []) if isinstance(row, dict)]
+        rows = [row for row in (data.get("server_presets") or []) if isinstance(row, dict)]
+        self._presets = rows
+        return rows
 
     # ── конфиг замены и цена ────────────────────────────────────────────
     async def server_config(self, server_id: str) -> dict:
@@ -216,7 +233,12 @@ class TimewebProvider(HostProvider):
         return {
             "server_id": str(server.get("id") or server_id),
             "name": str(server.get("name") or ""),
+            # У части серверов карточка отдаёт пресет — тогда заказ-копия идёт по
+            # нему (это точнее, чем пересобирать configuration вручную).
+            "preset_id": _int(server.get("preset_id")),
             "os_id": _int((os_list[0] if os_list else {}).get("id")),
+            "os_name": " ".join(str((os_list[0] if os_list else {}).get(key) or "")
+                                for key in ("name", "version")).strip(),
             "configuration": {
                 "configurator_id": _int(server.get("configurator_id")),
                 "cpu": _int(server.get("cpu")),
@@ -308,10 +330,27 @@ class TimewebProvider(HostProvider):
         публичный IPv4 сразу при создании (без него машина будет без адреса).
         """
         cfg = dict(config or {})
-        configuration = cfg.get("configuration") or {}
+        raw_configuration = cfg.get("configuration") or {}
+        configuration = dict(raw_configuration)
         if configuration and not _int(configuration.get("configurator_id")):
             configuration = {}
-        preset_id = _int(cfg.get("preset_id")) or self._int_setting("timeweb_preset_id")
+        preset_id = _int(cfg.get("preset_id"))
+        if not preset_id and not configuration:
+            # Копия строится по живой машине: ищем тариф с теми же CPU/RAM/диском.
+            # Карточка может не отдать ни preset_id, ни configurator_id, а пайп
+            # «Заменить» к этому моменту уже удалил старую машину.
+            match = self._match_preset(
+                await self.presets(),
+                cpu=_int(raw_configuration.get("cpu")),
+                ram=_int(raw_configuration.get("ram")),
+                disk=_int(raw_configuration.get("disk")),
+                location=str(cfg.get("location")
+                             or self.s.get("timeweb_location") or "").strip(),
+            )
+            preset_id = _int(match.get("id"))
+        if not preset_id and not configuration:
+            # Заказ с нуля (без живой машины): берём тариф из настроек.
+            preset_id = self._int_setting("timeweb_preset_id")
         if not preset_id and not configuration:
             raise ProviderError(
                 "Timeweb: не выбран тариф — заполните «Timeweb: id тарифа» "
@@ -367,72 +406,160 @@ class TimewebProvider(HostProvider):
             resp = await client.post("/servers", json=payload)
         data = self._check(resp, "создание сервера")
         server = data.get("server") if isinstance(data.get("server"), dict) else {}
+        # Пароль приходит только здесь — запоминаем для «Автоноды».
+        self._root_pass = str(server.get("root_pass") or "")
         return {
             "status": resp.status_code,
             "id": str(server.get("id") or ""),
             "ip": str(server.get("main_ipv4") or ""),
-            "root_pass": str(server.get("root_pass") or ""),
+            "root_pass": self._root_pass,
             "server": server,
             "order": payload,
         }
 
-    async def _wait_extra_ip(self, server_id: str, old_ip: str,
-                             timeout: float = 90.0) -> str:
-        """Новый адрес появляется в карточке не мгновенно."""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            await asyncio.sleep(4)
-            try:
-                ips = await self.server_ips(server_id)
-            except ProviderError:
+    # ── публичные IPv4 ──────────────────────────────────────────────────
+    async def floating_ips(self) -> list[dict]:
+        """Публичные адреса аккаунта: id, ip, зона, к какому сервису привязан."""
+        if not self.configured:
+            raise ProviderError("Timeweb: не задан API-ключ")
+        async with self.client(self._base(), self._headers()) as client:
+            resp = await client.get("/floating-ips")
+        data = self._check(resp, "список публичных IP")
+        return [row for row in (data.get("ips") or []) if isinstance(row, dict)]
+
+    async def server_floating_ips(self, server_id: str) -> list[dict]:
+        """IPv4-адреса, привязанные именно к этой машине (IPv6 не в счёт)."""
+        rows: list[dict] = []
+        for row in await self.floating_ips():
+            if str(row.get("resource_type") or "") != "server":
                 continue
-            for row in ips:
-                value = str(row.get("ip") or "").strip()
-                if value and value != old_ip and ":" not in value:
-                    return value
-        return ""
+            if str(row.get("resource_id") or "") != str(server_id):
+                continue
+            if ":" in str(row.get("ip") or ""):
+                continue
+            rows.append(row)
+        return rows
+
+    async def _create_floating_ip(self, zone: str, ddos: bool) -> dict:
+        async with self.client(self._base(), self._headers()) as client:
+            resp = await client.post("/floating-ips",
+                                     json={"availability_zone": zone,
+                                           "is_ddos_guard": bool(ddos)})
+        data = self._check(resp, "заказ публичного IPv4")
+        ip = data.get("ip")
+        return ip if isinstance(ip, dict) else {}
+
+    async def _bind_floating_ip(self, ip_id: str, server_id: str) -> None:
+        async with self.client(self._base(), self._headers()) as client:
+            resp = await client.post(f"/floating-ips/{ip_id}/bind",
+                                      json={"resource_type": "server",
+                                            "resource_id": _int(server_id)})
+        self._check(resp, "привязка IPv4 к серверу")
+
+    async def _drop_floating_ip(self, ip_id: str) -> bool:
+        """Отвязать и удалить адрес: иначе он продолжает тарифицироваться."""
+        if not ip_id:
+            return False
+        ok = True
+        async with self.client(self._base(), self._headers()) as client:
+            resp = await client.post(f"/floating-ips/{ip_id}/unbind")
+            if resp.status_code >= 400:
+                ok = False
+            resp = await client.delete(f"/floating-ips/{ip_id}")
+            if resp.status_code >= 400:
+                ok = False
+        return ok
+
+    async def _wait_ip_ready(self, ip: str, timeout: float = 120.0) -> tuple[bool, str]:
+        """Новый адрес принимает входящие? Проверяем SSH и порт ноды.
+
+        Пока это не подтверждено, старый адрес не снимаем: иначе при сбое
+        привязки машина осталась бы без доступного IP.
+        """
+        ports = [22, int(self.s.get("marzban_node_port") or 62050)]
+        deadline = time.time() + timeout
+        last = "нет ответа"
+        while time.time() < deadline:
+            for port in ports:
+                try:
+                    _reader, writer = await asyncio.wait_for(
+                        asyncio.open_connection(ip, port), timeout=6)
+                    writer.close()
+                    return True, f"порт {port} отвечает"
+                except (OSError, asyncio.TimeoutError) as exc:
+                    last = f"{port}: {type(exc).__name__}"
+            await asyncio.sleep(8)
+        return False, last
 
     async def change_ip(self, server_id: str) -> dict:
-        """Смена адреса = покупка дополнительного IPv4 (основной не удаляется).
+        """Смена адреса: новый публичный IPv4 вместо старого, машина та же.
 
-        Timeweb не меняет основной адрес у живой машины: `DELETE
-        /servers/{id}/ips` на нём возвращает «Cannot remove Cloud Server
-        primary IP address». Поэтому берём новый адрес, а старый остаётся
-        основным — нода переезжает на новый. Дополнительные адреса прошлых
-        ротаций снимаем, чтобы сервер не копил платные IP.
+        Порядок выбран так, чтобы нода не оставалась без доступного адреса:
+        сначала заказываем и привязываем новый IPv4 и убеждаемся, что он
+        принимает входящие (SSH и порт ноды), и только потом снимаем старый.
+        Если новый не поднялся — откатываем его и оставляем старую машину живой.
+
+        Раньше здесь покупался «дополнительный» адрес через
+        `POST /servers/{id}/ips`, а основной оставался на сервере навсегда: у
+        машины копились платные IP, и «смена» на деле оставляла старый адрес
+        рабочим. Теперь старый отвязывается и удаляется — он же floating IP.
         """
         if not self.configured:
             raise ProviderError("Timeweb: не задан API-ключ")
-        server = await self.server_details(server_id)
-        old_ip = str(server.get("main_ipv4") or "")
-        removed: list[str] = []
-        if self._bool_setting("timeweb_delete_extra_ips", True):
-            for row in await self.server_ips(server_id):
-                value = str(row.get("ip") or "").strip()
-                if not value or row.get("is_main") or ":" in value:
-                    continue
-                async with self.client(self._base(), self._headers()) as client:
-                    resp = await client.request("DELETE", f"/servers/{server_id}/ips",
-                                                json={"ip": value})
-                if resp.status_code < 400:
-                    removed.append(value)
-        async with self.client(self._base(), self._headers()) as client:
-            resp = await client.post(f"/servers/{server_id}/ips", json={"type": "ipv4"})
-        data = self._check(resp, "выдача дополнительного IPv4")
-        fresh = str((data.get("server_ip") or {}).get("ip") or "").strip()
-        if not fresh:
-            fresh = await self._wait_extra_ip(server_id, old_ip)
-        if not fresh:
+        current = await self.server_floating_ips(server_id)
+        if not current:
             raise ProviderError(
-                f"Timeweb: сервер {server_id} не получил новый IPv4 — "
-                "свободные адреса в этой локации закончились, повторите позже"
+                f"Timeweb: у сервера {server_id} нет публичного IPv4 — менять нечего. "
+                "Проверьте машину в панели Timeweb"
             )
+        old = current[0]
+        old_ip = str(old.get("ip") or "").strip()
+        zone = str(old.get("availability_zone") or "").strip()
+        if not zone:
+            raise ProviderError(
+                f"Timeweb: не удалось определить зону адреса {old_ip} — "
+                "смена IP невозможна, повторите позже"
+            )
+
+        fresh = await self._create_floating_ip(zone, bool(old.get("is_ddos_guard")))
+        new_id = str(fresh.get("id") or "")
+        new_ip = str(fresh.get("ip") or "").strip()
+        if not new_id or not new_ip:
+            raise ProviderError(
+                "Timeweb: не удалось заказать новый IPv4 (свободных адресов в зоне "
+                f"{zone} нет?) — старый {old_ip} не тронут, повторите позже"
+            )
+        try:
+            await self._bind_floating_ip(new_id, server_id)
+            ready, detail = await self._wait_ip_ready(new_ip)
+            if not ready:
+                raise ProviderError(
+                    f"Timeweb: адрес {new_ip} выдан, но не принимает входящие "
+                    f"({detail}). Оставил старый {old_ip} — машина работает, "
+                    "повторите смену позже"
+                )
+        except Exception:
+            # Платный адрес не должен висеть в аккаунте после неудачной попытки.
+            await self._drop_floating_ip(new_id)
+            raise
+
+        released: list[str] = []
+        if self._bool_setting("timeweb_delete_extra_ips", True):
+            for row in current:
+                ip = str(row.get("ip") or "").strip()
+                if not ip or ip == new_ip:
+                    continue
+                if await self._drop_floating_ip(str(row.get("id") or "")):
+                    released.append(ip)
+        kept = [str(row.get("ip") or "") for row in current
+                if str(row.get("ip") or "") not in released and row.get("ip")]
         return {
             "old_ip": old_ip,
-            "new_ip": fresh,
-            "ips": [old_ip, fresh] if old_ip else [fresh],
-            "removed": removed,
-            "kept_old": True,
+            "new_ip": new_ip,
+            "ips": [new_ip, *kept],
+            "released": released,
+            "kept_old": bool(kept),
+            "zone": zone,
         }
 
     async def delete_server(self, server_id: str) -> dict:
@@ -487,6 +614,9 @@ class TimewebProvider(HostProvider):
                     password = str((await self.server_details(ready.id)).get("root_pass") or "")
                 except ProviderError:
                     password = ""
+            if not password:
+                # Карточка пароль не отдаёт — берём тот, что пришёл при создании.
+                password = self._root_pass
             return {"id": ready.id, "name": ready.name, "ip": ready.ip,
                     "password": password, "status": ready.status}
         return {}

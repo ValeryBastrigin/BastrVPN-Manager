@@ -250,23 +250,28 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
 - **Timeweb Cloud** (`api.timeweb.cloud/api/v1`) — единственный провайдер с настоящей
   **почасовой тарификацией**: у `POST /servers` нет поля «период», машина просто списывает
   деньги с баланса за каждый час (`GET /account/finances` → `balance`, `hourly_cost`).
-  Поэтому «Заменить» здесь может работать пересозданием за стоимость часа, а не месяца.
+  Поэтому «Заменить» здесь работает сменой IP без пересоздания машины: публичный IPv4 —
+  отдельная сущность аккаунта (`GET/POST /floating-ips`), адрес закрепляется за аккаунтом,
+  а не за сервером, поэтому его можно отвязать и назначить другому сервису в той же зоне.
+  Проверено на живой машине: `POST /floating-ips` + `POST /floating-ips/{id}/bind`
+  (`resource_type: "server"`) даёт второй IPv4, который сразу принимает входящие (SSH и порт
+  ноды), — значит машину, ноду и данные пересоздавать не нужно. Панель привязывает новый
+  адрес, ждёт открытия портов 22/62050 и только потом отвязывает и удаляет старый
+  (`timeweb_delete_extra_ips`), иначе он продолжал бы тарифицироваться. Если новый адрес не
+  поднялся — он откатывается, а старый остаётся на машине.
   Публичной OpenAPI-спеки нет (Redoc на сайте закрыт), схема сверена с официальным CLI
-  `timeweb-cloud/twc` (`twc/api/client.py`, `commands/server.py`): тариф задаётся
-  `preset_id` (`GET /presets/servers`, цены там **месячные**) либо
+  `timeweb-cloud/twc` (`twc/api/client.py`, `commands/server.py`, `commands/floating_ip.py`):
+  тариф задаётся `preset_id` (`GET /presets/servers`, цены там **месячные**) либо
   `configuration {configurator_id, cpu, ram, disk}`, обязательны `os_id`
   (`GET /os/servers`: 99 — Ubuntu 24.04, 95 — Debian 12) и `bandwidth`, а публичный IPv4
   выдаётся только при `network: {floating_ip: "create_ip"}` — без него машина создастся
-  без адреса. Смены основного IP у живой машины нет (`DELETE /servers/{id}/ips` на основном
-  адресе отвечает «Cannot remove Cloud Server primary IP address»), поэтому «смена IP» =
-  `POST /servers/{id}/ips {"type":"ipv4"}`: новый адрес приходит сразу в `server_ip.ip`,
-  нода переезжает на него, а доп. адреса прошлых ротаций панель снимает
-  (`timeweb_delete_extra_ips`). Настройки: `timeweb_api_key`, `timeweb_preset_id`,
+  без адреса. Настройки: `timeweb_api_key`, `timeweb_preset_id`,
   `timeweb_os_id`, `timeweb_bandwidth`, `timeweb_location`, `timeweb_is_ddos_guard`,
   `timeweb_order_payload`. Цены на 08.12.2026: `nl-1` Cloud NL-15 (1 CPU/1 ГБ/15 ГБ NVMe,
   200 Мбит/с) — 950 ₽/мес ≈ 1.32 ₽/час, `us-4` Cloud US-15 — 2020 ₽/мес ≈ 2.81 ₽/час
-  (у Aeza ≈ 5 ₽/час). Перед заказом панель требует запас хотя бы на сутки: стратегия
-  «пересоздать» удаляет машину первой.
+  (у Aeza ≈ 5 ₽/час). IPv4 официально тарифицируется почасово, но при смене адреса старый
+  удаляется, поэтому сумма в счёте не растёт. Перед заказом новой машины панель требует
+  запас хотя бы на сутки: стратегия «пересоздать» удаляет машину первой.
 - **Marzban 0.8.x**: нет `PUT /api/host/{id}`; хосты меняются bulk-запросом
   `PUT /api/hosts` с телом `{inbound_tag: [host, …]}`. После смены адреса ноды
   обязателен `POST /api/node/{id}/reconnect`: без него мастер держит старую сессию

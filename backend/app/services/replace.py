@@ -28,6 +28,7 @@ from . import checks, dns, settings_store
 from . import rotation
 from .logbus import bus
 from .providers.base import ProviderError
+from .providers.registry import get_provider
 from .subparser import parse_subscription
 
 JOBS: dict[str, ReplaceJob] = {}
@@ -226,6 +227,13 @@ async def _pipeline(job: ReplaceJob, db: Session, settings: dict) -> None:
     mark(job, "нода", "ok",
          f"{node.name or old_ip} · {node.provider} #{node.provider_server_id}")
 
+    # Способ замены определяет сам провайдер: у Aeza адрес живой машины не
+    # поменять (лимит account.ip.daily), поэтому «Заменить» = удалить и заказать
+    # такую же новую; Timeweb меняет floating IPv4 без пересоздания машины.
+    provider = get_provider(node.provider, settings)
+    recreate = (getattr(provider, "replace_strategy", "change_ip") == "recreate"
+                or (job.strategy or "") == "recreate")
+
     # Ноды, заведённые до «Автоноды», лежат без marzban_node_id — без него мастер
     # не узнает про новый адрес. Ищем по текущему IP до смены адреса.
     if node.marzban_node_id:
@@ -281,17 +289,17 @@ async def _pipeline(job: ReplaceJob, db: Session, settings: dict) -> None:
         )
 
     if job.dry_run:
-        mark(job, "смена IP", "skip", "пробный прогон: провайдер не вызывался"
-             if node.provider != "aeza" else
-             "пробный прогон: ни удаления, ни заказа не было")
+        mark(job, "пересоздание" if recreate else "смена IP", "skip",
+             "пробный прогон: ни удаления, ни заказа не было" if recreate
+             else "пробный прогон: провайдер не вызывался")
         job.new_ip = old_ip
         return
 
-    if node.provider == "aeza":
-        # Aeza не меняет IP существующей машине: делаем «замену» пересозданием
+    if recreate:
+        # Провайдер не меняет адрес существующей машине: «замена» = пересоздание
         # (удалить → заказать новую), об этом же говорит план в панели.
         job.strategy = "recreate"
-        new_ip = await _recreate_aeza(job, db, settings, node, old_ip)
+        new_ip = await _recreate(job, db, settings, node, old_ip, provider)
     else:
         result = await rotation.execute(node.provider, node.provider_server_id,
                                         db, settings, job.strategy)
@@ -309,6 +317,10 @@ async def _pipeline(job: ReplaceJob, db: Session, settings: dict) -> None:
             mark(job, "старый IP", "warn",
                  f"{old_ip} остался на сервере ({', '.join(details['ips'])}); "
                  "убрать его можно только в панели провайдера")
+        elif details.get("released"):
+            mark(job, "старый IP", "ok",
+                 f"{', '.join(details['released'])} снят с аккаунта — "
+                 "платить за два адреса не нужно")
         if details.get("charged"):
             mark(job, "оплата", "ok",
                  f"списано {details['charged']} {details.get('currency') or ''}".strip())
@@ -339,7 +351,7 @@ async def _pipeline(job: ReplaceJob, db: Session, settings: dict) -> None:
         mark(job, "DNS-проверка", "ok" if verification["ok"] else "warn",
              f"{names[0]} → {new_ip} ({summary})")
 
-    if node.provider == "aeza":
+    if recreate:
         # Ноду на новой машине уже поднял деплой (ensure_node: строка Marzban
         # переиспользуется по имени), поэтому здесь остаётся перевесить хосты,
         # если в подписке были IP, и добить переподключение.
@@ -390,52 +402,92 @@ async def _pipeline(job: ReplaceJob, db: Session, settings: dict) -> None:
 
 
 
-async def _recreate_aeza(job: ReplaceJob, db: Session, settings: dict,
-                        node: ServerNode, old_ip: str) -> str:
-    """Aeza: удалить машину и заказать новую — иначе IP не поменять.
+def _config_summary(config: dict, fallback_id: str = "") -> str:
+    """Строка «что за машина» для журнала: у провайдеров разные поля."""
+    parts = [f"#{config.get('server_id') or fallback_id or '—'}"]
+    if config.get("product_name"):
+        parts.append(str(config["product_name"]))
+    elif config.get("preset_id"):
+        parts.append(f"тариф {config['preset_id']}")
+    conf = config.get("configuration") or {}
+    if conf.get("cpu") or conf.get("ram"):
+        parts.append(f"{conf.get('cpu') or '?'} CPU / {conf.get('ram') or '?'} МБ / "
+                     f"{conf.get('disk') or '?'} МБ")
+    if config.get("location"):
+        parts.append(str(config["location"]))
+    os_name = config.get("os_name") or config.get("os")
+    if os_name:
+        parts.append(f"ОС {os_name}")
+    if config.get("term"):
+        parts.append(f"тариф {config['term']}")
+    return " · ".join(parts)
 
-    У Aeza `change_ip` упирается в лимит `account.ip.daily` (3 смены в сутки на
-    аккаунт) и стоит 2 ₽ за смену. Сценарий панели: снять конфигурацию живой
-    машины, удалить её (это же освобождает место в лимите 5/5), заказать такую
-    же новую (у неё сразу новый IP) и развернуть на ней ноду через «Автоноду».
+
+def _quote_summary(quote: dict, config: dict) -> str:
+    """Цена новой машины: у почасовых хостеров показываем и час, и месяц."""
+    currency = str(quote.get("currency") or "")
+    hourly = quote.get("hourly")
+    monthly = quote.get("price") or quote.get("monthly")
+    if hourly:
+        text = f"≈{hourly} {currency}/час"
+        if monthly:
+            text += f" (≈{monthly} {currency}/мес)"
+    elif monthly is not None:
+        text = f"{monthly} {currency}/{config.get('term') or 'период'}"
+    else:
+        text = "цена не определена — решает ответ API"
+    balance = quote.get("balance")
+    if balance is not None:
+        text += f", на балансе {balance} {currency}"
+    return text
+
+
+async def _recreate(job: ReplaceJob, db: Session, settings: dict, node: ServerNode,
+                    old_ip: str, provider) -> str:
+    """Удалить машину и заказать такую же новую — иначе адрес не поменять.
+
+    Так работают провайдеры с `replace_strategy = "recreate"`: у Aeza смена IP
+    упирается в лимит `account.ip.daily` (3 в сутки на аккаунт) и стоит 2 ₽, у
+    Timeweb основной IPv4 нельзя ни удалить, ни заменить у живой машины.
+    Сценарий панели: снять конфигурацию живой машины, удалить её, заказать такую
+    же новую (у неё сразу чистый IP) и развернуть на ней ноду через «Автоноду».
     """
-    from .providers.registry import get_provider
+    label = getattr(provider, "label", node.provider) or node.provider
 
-    provider = get_provider("aeza", settings)
+    # Привязка могла устареть: провайдер пересоздал машину под тем же IP, и в
+    # базе остался id удалённого сервиса (Aeza отвечает «invalid status»).
+    rebound = await rotation.rebind_stale_binding(db, provider, node)
+    if rebound:
+        mark(job, "привязка", "warn", rebound)
+
     config = await provider.server_config(node.provider_server_id)
-    if not config.get("product_id"):
-        raise ProviderError(
-            "Aeza: не удалось определить продукт машины — заказывать нечего. "
-            "Проверьте API-ключ Aeza и что сервис ещё существует"
-        )
-    mark(job, "конфигурация", "ok",
-         f"#{node.provider_server_id} · {config['product_name']} "
-         f"({config['location'] or '—'}), ОС {config['os'] or '—'}, "
-         f"тариф {config['term']}")
+    mark(job, "конфигурация", "ok", _config_summary(config, node.provider_server_id))
 
+    # Цена проверяется до удаления: если баланса не хватает, пайп встанет здесь,
+    # а машина останется живой.
     quote = await provider.order_preview(config)
-    mark(job, "цена", "ok",
-         f"новая машина {quote['price']} {quote['currency']}/{config['term']} "
-         "с баланса Aeza")
+    mark(job, "цена", "ok", _quote_summary(quote, config))
 
     known = {item.id for item in await provider.list_servers()}
 
     await provider.delete_server(node.provider_server_id)
     if not await provider.wait_gone(node.provider_server_id):
         raise ProviderError(
-            f"Aeza: сервер #{node.provider_server_id} не исчез из аккаунта — "
-            "заказ новой машины упрётся в лимит, поэтому пайп остановлен. "
-            "Проверьте сервис в ЛК Aeza"
+            f"{label}: сервер #{node.provider_server_id} не исчез из аккаунта — "
+            "заказ новой машины может упереться в лимит, поэтому пайп остановлен. "
+            f"Проверьте сервис в ЛК {label}"
         )
     mark(job, "удаление машины", "ok",
-         f"#{node.provider_server_id} удалён — место в лимите машин освобождено")
+         f"#{node.provider_server_id} удалён — старый адрес {old_ip} отпущен")
 
-    await provider.create_server(config, name=node.name or config["name"])
+    await provider.create_server(
+        config, name=node.name or config.get("name") or f"node-{old_ip}")
     fresh = await provider.wait_new_server(known, on_tick=lambda text: log(job, text))
     if not fresh:
         raise ProviderError(
-            "Aeza: заказ отправлен, но новая машина не появилась за 20 минут. "
-            "Старая уже удалена — проверьте заказ в ЛК Aeza (он мог встать в очередь)"
+            f"{label}: заказ отправлен, но новая машина не появилась за 20 минут. "
+            f"Старая уже удалена — проверьте заказ в ЛК {label} "
+            "(он мог встать в очередь)"
         )
     mark(job, "заказ новой", "ok",
          f"сервер #{fresh['id']} ({fresh['name']}) создан")
@@ -478,9 +530,9 @@ async def _deploy_node(job: ReplaceJob, settings: dict, node: ServerNode,
     password = str(fresh.get("password") or "")
     if not password:
         raise ProviderError(
-            f"Aeza: новая машина #{fresh.get('id')} создана, но root-пароль не "
-            "пришёл в API. Возьмите его в ЛК Aeza и запустите «Автоноду» вручную "
-            f"для {new_ip}"
+            f"машина #{fresh.get('id')} ({new_ip}) создана, но root-пароль не "
+            f"пришёл в API {node.provider}. Возьмите его в ЛК провайдера и "
+            f"запустите «Автоноду» вручную для {new_ip}"
         )
     deploy_job = DeployJob(
         id=uuid4().hex,
