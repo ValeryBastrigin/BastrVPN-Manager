@@ -89,6 +89,33 @@ export const api = {
       body: JSON.stringify({ address, verdict, comment }),
     }),
 
+  // Лента событий панели: замены IP с причиной, блокировки, ошибки.
+  notifications: (params: {
+    limit?: number; kind?: string; severity?: string;
+    unread?: boolean; q?: string; before_id?: number;
+  } = {}) => {
+    const search = new URLSearchParams();
+    search.set("limit", String(params.limit ?? 60));
+    if (params.kind) search.set("kind", params.kind);
+    if (params.severity) search.set("severity", params.severity);
+    if (params.unread) search.set("unread", "true");
+    if (params.q) search.set("q", params.q);
+    if (params.before_id) search.set("before_id", String(params.before_id));
+    return request<NotificationsPage>(`/api/notifications?${search.toString()}`);
+  },
+  notificationsUnread: () => request<{ unread: number }>("/api/notifications/unread"),
+  notificationsRead: (ids: number[] = []) =>
+    request<{ updated: number }>("/api/notifications/read", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }),
+  notificationRead: (id: number) =>
+    request<{ updated: number }>(`/api/notifications/${id}/read`, { method: "POST" }),
+  notificationDelete: (id: number) =>
+    request<{ deleted: number }>(`/api/notifications/${id}`, { method: "DELETE" }),
+  notificationsClear: () =>
+    request<{ deleted: number }>("/api/notifications", { method: "DELETE" }),
+
   providers: () => request<{ providers: any[]; strategy: string; auto: boolean; daily_limit: number }>(
     "/api/rotation/providers"
   ),
@@ -210,6 +237,42 @@ export type ReplaceJob = {
   new_ip: string;
   domain: string;
   message: string;
+  // Снимок «почему меняли»: провалы подряд, контуры РФ, вердикт детекции.
+  reason?: Record<string, any>;
   started_at: number;
   finished_at: number | null;
+};
+
+// Событие ленты «Уведомления»: замена IP, блокировка, развёртывание, ошибка.
+export type NotificationItem = {
+  id: number;
+  kind: "rotation" | "block" | "deploy" | "error" | "info" | string;
+  severity: "ok" | "warn" | "err" | "info";
+  title: string;
+  body: string;
+  details: Record<string, any>;
+  address: string;
+  provider: string;
+  provider_server_id: string;
+  job_id: string;
+  created_at: string;
+  read: boolean;
+  read_at: string | null;
+};
+
+export type NotificationStats = {
+  total: number;
+  unread: number;
+  day_total: number;
+  day_errors: number;
+  day_rotations: number;
+  day_blocks: number;
+};
+
+export type NotificationsPage = {
+  items: NotificationItem[];
+  stats: NotificationStats;
+  kinds: string[];
+  severities: string[];
+  has_more: boolean;
 };

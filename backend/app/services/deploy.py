@@ -13,7 +13,7 @@ from sqlmodel import Session
 
 from ..db import engine
 from ..models import ServerNode, utcnow
-from . import settings_store, telegram
+from . import notifications, settings_store, telegram
 from .logbus import bus
 from .marzban import MarzbanClient, MarzbanError
 
@@ -151,6 +151,9 @@ class DeployJob:
     # асинхронно, уже после установки). Пересоздание машины Aeza тоже не должно
     # плодить дубли с IP: домен уже указывает на нужный адрес через DNS.
     add_host: bool = False
+    # Пайп замены IP разворачивает ноду сам: он пишет одно сводное уведомление,
+    # поэтому деплой внутри него в ленту не дублируется.
+    notify: bool = True
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
 
@@ -641,6 +644,24 @@ async def run_deploy(job: DeployJob) -> None:
         log(job, f"=== {job.status} ===")
         bus.publish(job.id, "__done__")
         icon = "✅" if job.status == "done" else "❌"
+        if job.notify:
+            notifications.record_safe(
+                kind="deploy",
+                severity="ok" if job.status == "done" else "err",
+                title=(f"Нода развёрнута: {job.name or job.host}"
+                       if job.status == "done"
+                       else f"Развёртывание не удалось: {job.name or job.host}"),
+                body="\n".join(filter(None, [
+                    f"Адрес: {job.public_ip or job.host}:{job.port}",
+                    f"Нода в Marzban: #{job.node_id}" if job.node_id else "",
+                    f"Ошибка: {job.error}" if job.error else "",
+                ])),
+                details={"host": job.host, "public_ip": job.public_ip,
+                         "node_id": job.node_id, "location": job.location,
+                         "status": job.status, "error": job.error,
+                         "installed": job.installed},
+                address=job.public_ip or job.host,
+            )
         await telegram.notify(
             settings,
             f"{icon} <b>Автонода</b>\n{job.name} ({job.public_ip or job.host})\n"

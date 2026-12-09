@@ -13,7 +13,7 @@ from sqlmodel import Session
 from . import __version__, scheduler
 from .config import config
 from .db import engine, init_db
-from .routers import auth, checks, deploy, marzban, rotation
+from .routers import auth, checks, deploy, marzban, notifications, rotation
 from .routers import settings as settings_router
 from .services import replace, settings_store
 
@@ -54,7 +54,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-for module in (auth, settings_router, deploy, checks, marzban, rotation):
+for module in (auth, settings_router, deploy, checks, marzban, rotation, notifications):
     app.include_router(module.router)
 
 

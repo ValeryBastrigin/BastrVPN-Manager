@@ -93,6 +93,33 @@ class RotationLog(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow)
 
 
+class Notification(SQLModel, table=True):
+    """Событие для страницы «Уведомления»: замена IP, блокировка, ошибка.
+
+    Пишется поверх «сырых» журналов (RotationLog, replace_jobs.json): там лежат
+    технические данные, а здесь — готовое к чтению событие с причиной и деталями
+    (шаги пайпа, контуры РФ, текст ошибки), чтобы разбирать инцидент без похода
+    в `docker logs`.
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    # rotation — замена/ротация IP, block — серия провалов из чекера,
+    # deploy — развёртывание ноды, error — ошибка без привязки к задаче,
+    # info — служебные сообщения панели.
+    kind: str = "info"
+    severity: str = "info"  # ok | warn | err | info
+    title: str = ""
+    body: str = Field(default="", sa_column=Column(Text, default=""))
+    # JSON-снимок для раскрывающегося блока: причина, шаги, контуры, IP.
+    details: str = Field(default="", sa_column=Column(Text, default=""))
+    address: str = ""
+    provider: str = ""
+    provider_server_id: str = ""
+    job_id: str = ""
+    read_at: Optional[datetime] = None
+    created_at: datetime = Field(default_factory=utcnow)
+
+
 class AuditLog(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     actor: str = ""

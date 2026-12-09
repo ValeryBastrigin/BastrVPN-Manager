@@ -3,21 +3,21 @@ import { api } from "./api";
 import Login from "./pages/Login";
 import AutoNode from "./pages/AutoNode";
 import Checker from "./pages/Checker";
-import Rotation from "./pages/Rotation";
+import Notifications from "./pages/Notifications";
 import Settings from "./pages/Settings";
 
-type Page = "autonode" | "checker" | "rotation" | "settings";
+type Page = "autonode" | "checker" | "notifications" | "settings";
 
 const NAV: { id: Page; label: string; icon: string }[] = [
   { id: "autonode", label: "Автонода", icon: "🚀" },
   { id: "checker", label: "IP-чекер", icon: "📡" },
-  { id: "rotation", label: "Авторотация", icon: "🔄" },
+  { id: "notifications", label: "Уведомления", icon: "🔔" },
 ];
 
 const TITLES: Record<Page, string> = {
   autonode: "Автонода",
   checker: "IP-чекер",
-  rotation: "Авторотация",
+  notifications: "Уведомления",
   settings: "Настройки",
 };
 
@@ -46,6 +46,7 @@ export default function App() {
   const [ready, setReady] = useState(false);
   const [page, setPage] = useState<Page>("autonode");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [unread, setUnread] = useState(0);
 
   useEffect(() => {
     api
@@ -54,6 +55,26 @@ export default function App() {
       .catch(() => setUser(null))
       .finally(() => setReady(true));
   }, []);
+
+  // Бейдж непрочитанных в меню: лёгкий запрос раз в минуту, чтобы счётчик
+  // обновлялся и на других страницах (события пишет бэкенд, а не UI).
+  useEffect(() => {
+    if (!user) return;
+    let alive = true;
+    const load = () => {
+      api.notificationsUnread()
+        .then((data) => {
+          if (alive) setUnread(data.unread);
+        })
+        .catch(() => undefined);
+    };
+    load();
+    const timer = window.setInterval(load, 60000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [user, page]);
 
   // Меню-шторка на телефоне: Esc закрывает, скролл страницы блокируется,
   // чтобы жест не «проваливался» под оверлей.
@@ -113,6 +134,11 @@ export default function App() {
             >
               <span>{item.icon}</span>
               {item.label}
+              {item.id === "notifications" && unread > 0 && (
+                <span className="nav-badge" aria-label={`${unread} непрочитанных`}>
+                  {unread > 99 ? "99+" : unread}
+                </span>
+              )}
             </button>
           ))}
         </nav>
@@ -151,7 +177,7 @@ export default function App() {
       <main className="main">
         {page === "autonode" && <AutoNode />}
         {page === "checker" && <Checker />}
-        {page === "rotation" && <Rotation />}
+        {page === "notifications" && <Notifications onUnread={setUnread} />}
         {page === "settings" && <Settings />}
       </main>
     </div>

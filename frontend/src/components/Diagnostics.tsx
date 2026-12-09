@@ -1,38 +1,40 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 
-export default function Rotation() {
-  const [providers, setProviders] = useState<any[]>([]);
-  const [strategy, setStrategy] = useState("change_ip");
-  const [auto, setAuto] = useState(false);
-  const [limit, setLimit] = useState(3);
-  const [servers, setServers] = useState<Record<string, any[]>>({});
+/**
+ * Диагностика ротации: что «сгорело» по чекеру и чем это лечится, плюс журнал
+ * прошлых операций. Раньше это была страница «Авторотация»; теперь она живёт
+ * внутри «Уведомлений» — лента отвечает на «что случилось», а этот блок на
+ * «что делать прямо сейчас».
+ */
+export default function Diagnostics() {
+  const [blocked, setBlocked] = useState<{
+    threshold: number; auto: boolean; hosts_sync: boolean; items: any[];
+  } | null>(null);
   const [logs, setLogs] = useState<any[]>([]);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
-  const [blocked, setBlocked] = useState<{
-    threshold: number; auto: boolean; hosts_sync: boolean; items: any[];
-  } | null>(null);
 
   useEffect(() => {
-    api.providers()
-      .then((res: any) => {
-        setProviders(res.providers);
-        setStrategy(res.strategy);
-        setAuto(res.auto);
-        setLimit(res.daily_limit);
-      })
-      .catch((err) => setError(err.message));
-    api.rotationLogs().then((res: any) => setLogs(res.logs)).catch(() => undefined);
     void loadBlocked();
+    void loadLogs();
   }, []);
 
   async function loadBlocked() {
     try {
       setBlocked(await api.blockedIps());
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
+  async function loadLogs() {
+    try {
+      const res = await api.rotationLogs();
+      setLogs(res.logs);
     } catch {
-      setBlocked(null);
+      setLogs([]);
     }
   }
 
@@ -102,109 +104,32 @@ export default function Rotation() {
     }
   }
 
-  async function loadServers(key: string) {
-    setBusy(`load:${key}`);
-    setError("");
-    try {
-      const res = await api.providerServers(key);
-      setServers((prev) => ({ ...prev, [key]: res.servers }));
-    } catch (err: any) {
-      setError(`${key}: ${err.message}`);
-    } finally {
-      setBusy("");
-    }
-  }
-
-  async function rotate(key: string, serverId: string) {
-    setBusy(`rotate:${key}:${serverId}`);
+  async function replace(address: string) {
+    if (!window.confirm(`Заменить IP для ${address}? Провайдер спишет деньги.`)) return;
+    setBusy(`replace:${address}`);
     setError("");
     setNote("");
     try {
-      const plan: any = await api.rotationPlan(key, serverId);
-      const steps = (plan.steps || []).map((step: string, index: number) => `${index + 1}. ${step}`).join("\n");
-      const question = `Провайдер: ${key}\nСервер: ${plan.server?.name} (${plan.server?.ip || "нет IP"})\n\n${steps}\n\nВыполнить?`;
-      if (!window.confirm(question)) {
-        setBusy("");
-        return;
-      }
-      const result: any = await api.rotate(key, serverId, plan.strategy, true);
-      setNote(`Готово: ${JSON.stringify(result)}`);
-      await loadServers(key);
+      const res = await api.replaceIp(address);
+      setNote(`Замена запущена: задача ${res.job.id.slice(0, 8)} — прогресс в «IP-чекере».`);
       await loadBlocked();
-      const res = await api.rotationLogs();
-      setLogs(res.logs);
+      await loadLogs();
     } catch (err: any) {
       setError(err.message);
-      const res = await api.rotationLogs().catch(() => ({ logs: [] as any[] }));
-      setLogs(res.logs);
     } finally {
       setBusy("");
     }
   }
 
   return (
-    <div>
-      <h1>Авторотация</h1>
-      <p className="subtitle">
-        Стратегия: <b>{strategy}</b> · {auto ? "авторежим включён" : "нужно подтверждение"} ·{" "}
-        {limit > 0 ? `лимит ${limit}/сутки` : "без лимита на сутки"}
-      </p>
-
+    <div className="diag">
       {error && <div className="alert err">{error}</div>}
-      {note && <div className="alert info" style={{ whiteSpace: "pre-wrap" }}>{note}</div>}
+      {note && <div className="alert info">{note}</div>}
 
-      <div className="grid grid-3">
-        {providers.map((provider) => (
-          <div className="provider" key={provider.key}>
-            <div className="provider-head">
-              <b>{provider.label}</b>
-              <span className={`badge ${provider.configured ? "ok" : "warn"}`}>
-                {provider.configured ? "ключ задан" : "нет ключа"}
-              </span>
-            </div>
-            <button
-              className="btn sm"
-              onClick={() => loadServers(provider.key)}
-              disabled={!provider.configured || busy === `load:${provider.key}`}
-            >
-              {busy === `load:${provider.key}` ? "Загружаю…" : "Показать серверы"}
-            </button>
-
-            {servers[provider.key]?.length ? (
-              <div className="server-list">
-                {servers[provider.key].map((server) => (
-                  <div className="server-row" key={server.id}>
-                    <div className="server-main">
-                      <span className="mono small">
-                        {server.sub_address || <span className="muted">не в подписке</span>}
-                      </span>
-                      <span className="muted small">
-                        {server.name} · #{server.id} ·{" "}
-                        {server.ips?.length > 1 ? server.ips.join(", ") : server.ip || "нет IP"}
-                      </span>
-                    </div>
-                    <button
-                      className="btn danger sm"
-                      onClick={() => rotate(provider.key, server.id)}
-                      disabled={busy.startsWith("rotate:")}
-                    >
-                      {busy === `rotate:${provider.key}:${server.id}` ? "…" : "Ротация"}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            ) : null}
-            {servers[provider.key] && !servers[provider.key].length && (
-              <p className="muted small" style={{ marginTop: 10 }}>Серверов не найдено.</p>
-            )}
-          </div>
-        ))}
-      </div>
-
-      <div className="card" style={{ marginTop: 18 }}>
+      <div className="card">
         <div className="card-head">
           <h2 style={{ margin: 0 }}>Блокировки по чекеру</h2>
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row wrap" style={{ gap: 8 }}>
             <span className="muted small">
               {blocked
                 ? [
@@ -214,15 +139,13 @@ export default function Rotation() {
                   ].filter(Boolean).join(" · ")
                 : "нет данных"}
             </span>
-            <button className="btn ghost sm" onClick={loadBlocked} disabled={busy === "hosts"}>
-              Обновить
-            </button>
+            <button className="btn ghost sm" onClick={loadBlocked}>Обновить</button>
             <button className="btn ghost sm" onClick={repairHosts} disabled={busy === "hosts"}
                     title="Перевесить хосты Marzban, застрявшие на старых IP">
-              {busy === "hosts" ? "…" : "Починить хосты подписки"}
+              {busy === "hosts" ? "…" : "Починить хосты"}
             </button>
             <button className="btn ghost sm" onClick={linkMarzban} disabled={busy === "marzban"}
-                    title="Сопоставить ноды «Автоноды» с нодами Marzban по IP — без этого мастер не узнает новый адрес">
+                    title="Сопоставить ноды «Автоноды» с нодами Marzban по IP">
               {busy === "marzban" ? "…" : "Сопоставить с Marzban"}
             </button>
           </div>
@@ -230,7 +153,7 @@ export default function Rotation() {
         {!blocked?.items.length && (
           <p className="muted small">
             Нет IP, падающих {blocked?.threshold ?? 3} прогона подряд. Порог меняется
-            в настройках («IP-чекер» → «Порог провалов подряд до ротации»).
+            в «Настройках» → «IP-чекер» → «Порог провалов подряд до ротации».
           </p>
         )}
         {!!blocked?.items.length && (
@@ -256,11 +179,11 @@ export default function Rotation() {
                     {item.rotatable ? (
                       <button
                         className="btn danger sm"
-                        onClick={() => rotate(item.provider, item.provider_server_id)}
-                        disabled={busy.startsWith("rotate:")}
+                        onClick={() => replace(item.address)}
+                        disabled={busy.startsWith("replace:")}
                         title="Сменить IP у провайдера и перевесить хосты Marzban"
                       >
-                        Сменить IP
+                        {busy === `replace:${item.address}` ? "…" : "Сменить IP"}
                       </button>
                     ) : (
                       <button
@@ -281,7 +204,10 @@ export default function Rotation() {
       </div>
 
       <div className="card" style={{ marginTop: 18 }}>
-        <h2>Журнал ротаций</h2>
+        <div className="card-head">
+          <h2 style={{ margin: 0 }}>Журнал ротаций</h2>
+          <button className="btn ghost sm" onClick={loadLogs}>Обновить</button>
+        </div>
         {!logs.length && <p className="muted small">Операций пока не было.</p>}
         {logs.length > 0 && (
           <table>

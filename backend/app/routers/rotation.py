@@ -222,7 +222,8 @@ async def start_replace(payload: ReplaceIn,
                            "Дождитесь завершения одной из них или поднимите лимит "
                            "в «Настройки → Авторотация».",
                 )
-    job = replace_service.start(address, payload.strategy, payload.dry_run)
+    job = replace_service.start(address, payload.strategy, payload.dry_run,
+                                reason={"source": "manual"})
     return {"job": job.as_dict()}
 
 

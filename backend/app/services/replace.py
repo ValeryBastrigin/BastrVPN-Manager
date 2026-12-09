@@ -26,6 +26,7 @@ from ..config import config
 from ..db import engine
 from ..models import ServerNode
 from . import checks, dns, settings_store
+from . import notifications
 from . import rotation
 from .logbus import bus
 from .providers.base import ProviderError
@@ -64,6 +65,9 @@ class ReplaceJob:
     new_ip: str = ""
     domain: str = ""
     message: str = ""
+    # Снимок «почему меняем»: провалы подряд, контуры РФ, вердикт детекции.
+    # Заполняется в run() и уходит в уведомление вместе с шагами пайпа.
+    reason: dict = field(default_factory=dict)
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
 
@@ -73,6 +77,7 @@ class ReplaceJob:
             "dry_run": self.dry_run, "status": self.status, "step": self.step,
             "steps": self.steps, "old_ip": self.old_ip, "new_ip": self.new_ip,
             "domain": self.domain, "message": self.message,
+            "reason": self.reason,
             "started_at": self.started_at, "finished_at": self.finished_at,
         }
 
@@ -572,6 +577,8 @@ async def _deploy_node(job: ReplaceJob, settings: dict, node: ServerNode,
         # Хосты в подписке — домены (uk1.bastrvpn.site и т.п.): они уже есть,
         # новая нода должна их подхватить, а не наплодить дублей с IP.
         add_host=False,
+        # Сводное уведомление пишет пайп замены: без дубля «нода развёрнута».
+        notify=False,
     )
     log(job, f"установка ноды на {new_ip}: SSH root + marzban-node (5–15 минут)")
     # Задача попадает в «Автоноду»: прогресс установки видно отдельной строкой,
@@ -599,10 +606,16 @@ def _marzban(settings: dict):
 
 
 def start(address: str, strategy: str = "change_ip",
-          dry_run: bool = False) -> ReplaceJob:
-    """Создаёт задачу и запускает пайп (вызывается из роутера)."""
+          dry_run: bool = False, reason: dict | None = None) -> ReplaceJob:
+    """Создаёт задачу и запускает пайп (вызывается из роутера).
+
+    `reason` — откуда пришла замена (кнопка, авторежим). Диагностику «почему»
+    пайп собирает сам из чекера и детекции РФ, поэтому в уведомлении видно и
+    причину, и результат.
+    """
     job = ReplaceJob(id=uuid4().hex, address=(address or "").strip(),
-                     strategy=strategy or "change_ip", dry_run=bool(dry_run))
+                     strategy=strategy or "change_ip", dry_run=bool(dry_run),
+                     reason=dict(reason or {}))
     JOBS[job.id] = job
     save_jobs()
     asyncio.create_task(run(job))
@@ -638,6 +651,62 @@ def _order_lock(provider_key: str) -> asyncio.Lock:
     return lock
 
 
+def _notify_finished(job: ReplaceJob) -> None:
+    """Событие в ленту «Уведомления»: что было, почему и чем закончилось.
+
+    Telegram отправляют сервисы ротации/деплоя, здесь — только запись в БД,
+    чтобы страница показывала историю с причиной и шагами пайпа.
+    """
+    if job.dry_run:
+        return
+    duration = int((job.finished_at or time.time()) - job.started_at)
+    reason_text = notifications.reason_summary(job.reason)
+    tunnel = next((step for step in reversed(job.steps)
+                   if step.get("name") in {"проверка туннеля", "итог"}), None)
+    lines: list[str] = []
+    if reason_text:
+        lines.append(f"Причина: {reason_text}")
+    if job.status == "done":
+        if job.new_ip:
+            lines.append(f"Новый адрес: {job.new_ip}"
+                         + (f" · домен {job.domain}" if job.domain else ""))
+        if tunnel and tunnel.get("detail"):
+            lines.append(f"{tunnel.get('name')}: {tunnel['detail']}")
+        if job.message:
+            lines.append(job.message)
+        lines.append(f"Заняло {duration} с · {len(job.steps)} шагов")
+        title = f"IP заменён: {job.old_ip or job.address} → {job.new_ip or '—'}"
+        severity = "warn" if job.message else "ok"
+    else:
+        lines.append(job.message or "причина не указана")
+        if job.new_ip:
+            lines.append(f"Адрес уже сменился на {job.new_ip} — проверьте ноду")
+        lines.append(f"Остановлено на шаге: {job.step or '—'}")
+        title = f"Замена IP не удалась: {job.address}"
+        severity = "err"
+
+    notifications.record_safe(
+        kind="rotation",
+        severity=severity,
+        title=title,
+        body="\n".join(lines),
+        details={
+            "причина": reason_text,
+            "source": job.reason.get("source") or "manual",
+            "diagnostics": job.reason,
+            "steps": job.steps,
+            "old_ip": job.old_ip,
+            "new_ip": job.new_ip,
+            "domain": job.domain,
+            "strategy": job.strategy,
+            "duration_s": duration,
+            "status": job.status,
+        },
+        address=job.old_ip or job.address,
+        job_id=job.id,
+    )
+
+
 async def run(job: ReplaceJob) -> None:
     job.status = "running"
     header = f"замена IP для {job.address}"
@@ -647,6 +716,14 @@ async def run(job: ReplaceJob) -> None:
     try:
         with Session(engine) as db:
             settings = settings_store.get_all(db)
+            # Почему меняем: серия провалов в чекере + глазами узлов РФ. Снимок
+            # попадает и в журнал задачи, и в уведомление — инцидент разбирается
+            # по одному экрану, без переключения на «IP-чекер».
+            if not job.reason:
+                job.reason = notifications.diagnose(db, job.address)
+            summary = notifications.reason_summary(job.reason)
+            if summary:
+                mark(job, "причина", "warn", summary)
             await _pipeline(job, db, settings)
         job.status = "done"
         tail = f"готово: {job.old_ip} → {job.new_ip or '—'}"
@@ -670,3 +747,4 @@ async def run(job: ReplaceJob) -> None:
         job.finished_at = time.time()
         save_jobs()
         bus.publish(job.id, "__done__")
+        _notify_finished(job)

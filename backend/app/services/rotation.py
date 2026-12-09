@@ -13,6 +13,7 @@ from ..models import RotationLog, ServerNode, Setting, utcnow
 from .providers.base import ProviderError
 from .providers.registry import get_provider
 from . import ownership, settings_store, telegram
+from . import notifications
 from .deploy import marzban_client, panel_host  # noqa: F401
 
 log = logging.getLogger("rotation")
@@ -138,6 +139,26 @@ def _node_for_ip(db: Session, ip: str) -> ServerNode | None:
     if not ip:
         return None
     return db.exec(select(ServerNode).where(ServerNode.ip == ip)).first()
+
+
+def _record(db: Session, *, severity: str, title: str, body: str, address: str,
+            provider: str, server_id: str, extra: dict | None = None) -> None:
+    """Событие в ленту «Уведомления»: причина считается по чекеру и детекции РФ."""
+    snapshot = notifications.diagnose(db, address)
+    reason = notifications.reason_summary(snapshot)
+    lines = [f"Причина: {reason}"] if reason else []
+    if body:
+        lines.append(body)
+    notifications.record_safe(
+        kind="rotation",
+        severity=severity,
+        title=title,
+        body="\n".join(lines),
+        details={"причина": reason, "diagnostics": snapshot, **(extra or {})},
+        address=address,
+        provider=provider,
+        provider_server_id=server_id,
+    )
 
 
 async def rebind_stale_binding(db: Session, provider, node: ServerNode) -> str:
@@ -318,6 +339,12 @@ async def execute(provider_key: str, server_id: str, db: Session, settings: dict
                         log.warning("хосты Marzban не перевешены: %s", exc)
             _finish_log(db, entry, "done", new_ip,
                         f"change_ip: {result}; хосты: {hosts or '—'}")
+            _record(db, severity="ok",
+                    title=f"Ротация: IP сменён {old_ip} → {new_ip or '—'}",
+                    body=f"{provider.label} #{server_id} · хостов обновлено: {len(hosts)}",
+                    address=old_ip, provider=provider_key, server_id=str(server_id),
+                    extra={"old_ip": old_ip, "new_ip": new_ip, "hosts": hosts,
+                           "strategy": "change_ip"})
             await telegram.notify(
                 settings,
                 f"🔄 <b>Ротация (смена IP)</b>\n{provider.label} #{server_id}\n"
@@ -355,6 +382,11 @@ async def execute(provider_key: str, server_id: str, db: Session, settings: dict
         await provider.delete_server(server_id)
         created = await provider.create_server(config) if config else await provider.create_server()
         _finish_log(db, entry, "done", "", f"recreate: {created}; quote: {quote}")
+        _record(db, severity="ok",
+                title=f"Ротация: сервер #{server_id} пересоздан",
+                body=f"{provider.label} · новый сервер: {created}",
+                address=old_ip, provider=provider_key, server_id=str(server_id),
+                extra={"old_ip": old_ip, "created": created, "strategy": "recreate"})
         await telegram.notify(
             settings,
             f"🔄 <b>Ротация (пересоздание)</b>\n{provider.label} #{server_id} удалён\n"
@@ -364,6 +396,11 @@ async def execute(provider_key: str, server_id: str, db: Session, settings: dict
                 "created": created, "next": "разверните ноду через модуль «Автонода»"}
     except Exception as exc:
         _finish_log(db, entry, "error", "", f"{type(exc).__name__}: {exc}")
+        _record(db, severity="err",
+                title=f"Ротация не удалась: {provider.label} #{server_id}",
+                body=f"{type(exc).__name__}: {exc}",
+                address=old_ip, provider=provider_key, server_id=str(server_id),
+                extra={"old_ip": old_ip, "strategy": strategy})
         await telegram.notify(
             settings, f"⚠️ <b>Ротация не удалась</b>\n{provider.label} #{server_id}\n{exc}"
         )
@@ -535,6 +572,32 @@ async def repair_hosts(db: Session, settings: dict) -> dict:
     return {"updated": updated, "pairs": pairs}
 
 
+def _record_block(db: Session, address: str, fails: int, detail: str,
+                  node: ServerNode | None) -> None:
+    """Предупреждение «IP выпал» с причиной: сколько провалов и что видят контуры."""
+    snapshot = notifications.diagnose(db, address)
+    reason = notifications.reason_summary(snapshot)
+    lines = [f"{fails} прогонов подряд без ответа"]
+    if reason:
+        lines.append(f"Детали: {reason}")
+    if node and node.provider:
+        lines.append(f"Нода: {node.name or address} · {node.provider} "
+                     f"#{node.provider_server_id}")
+    elif node is None:
+        lines.append("Ноды нет в «Автоноде» — авто-ротация невозможна, нужна ручная")
+    notifications.record_safe(
+        kind="block",
+        severity="warn",
+        title=f"IP выпал: {address}",
+        body="\n".join(lines),
+        details={"причина": reason, "fails": fails, "detail": detail,
+                 "diagnostics": snapshot},
+        address=address,
+        provider=node.provider if node else "",
+        provider_server_id=node.provider_server_id if node else "",
+    )
+
+
 async def handle_blocks(db: Session, settings: dict) -> dict:
     """Серия провалов IP → уведомление, а в авторежиме — смена IP.
 
@@ -569,6 +632,7 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
                             "reason": "нода не найдена в «Автоноде» — менять IP нечем"})
             if address not in already:
                 alerted.append(address)
+                _record_block(db, address, fails, detail, None)
                 await telegram.notify(
                     settings,
                     f"⚠️ <b>IP выпал</b>\n{address} — {fails} прогонов подряд\n{detail}\n"
@@ -580,6 +644,7 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
             skipped.append({"address": address, "reason": "авторежим выключен"})
             if address not in already:
                 alerted.append(address)
+                _record_block(db, address, fails, detail, node)
                 await telegram.notify(
                     settings,
                     f"⚠️ <b>IP выпал</b>\n{address} — {fails} прогонов подряд\n{detail}\n"
@@ -596,12 +661,24 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
             skipped.append({"address": address, "reason": str(exc)})
             if address not in already:
                 alerted.append(address)
+                _record(db, severity="err",
+                        title=f"Ротация не выполнена: {address}",
+                        body=f"{fails} провалов подряд · {exc}",
+                        address=address, provider=node.provider,
+                        server_id=str(node.provider_server_id),
+                        extra={"fails": fails, "detail": detail})
                 await telegram.notify(
                     settings, f"⚠️ <b>Ротация не выполнена</b>\n{address}\n{exc}"
                 )
         except Exception as exc:  # noqa: BLE001
             log.exception("ротация %s не удалась", address)
             skipped.append({"address": address, "reason": f"{type(exc).__name__}: {exc}"})
+            _record(db, severity="err",
+                    title=f"Ротация упала: {address}",
+                    body=f"{type(exc).__name__}: {exc}",
+                    address=address, provider=node.provider,
+                    server_id=str(node.provider_server_id),
+                    extra={"fails": fails, "detail": detail})
 
     _remember_alerts(db, alerted)
     log.info("блокировки: %s выпало, ротаций %s, уведомлений %s",
