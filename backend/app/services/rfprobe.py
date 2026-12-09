@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -51,9 +50,6 @@ CHECKHOST_CITIES = {
     "ru3": "СПб", "ru4": "СПб",
 }
 
-_IP_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
-
-
 class ProbeError(RuntimeError):
     """Источник замера недоступен: сеть, лимит или ошибка API."""
 
@@ -79,7 +75,6 @@ class Answer:
         if self.total <= 0:
             return "unknown"
         return "ok" if self.ok else "fail"
-
 
 
 # ── настройки ────────────────────────────────────────────────────────────────
@@ -551,7 +546,7 @@ async def run(db: Session, address: str = "") -> dict:
 
     locations = parse_locations(settings.get("rf_probe_locations", DEFAULT_LOCATIONS))
     nodes = parse_nodes(settings.get("rf_probe_checkhost_nodes", DEFAULT_CHECKHOST_NODES))
-    samples = max(1, min(10, _int(settings, "rf_probe_samples", 3)))
+    samples = max(1, min(10, _int(settings, "rf_probe_samples", 2)))
     concurrency = max(1, min(10, _int(settings, "rf_probe_concurrency", 3)))
     check_http = _bool(settings, "rf_probe_http", True)
     # Квота источников считается пробами, поэтому список адресов ограничен:
@@ -634,7 +629,6 @@ async def run(db: Session, address: str = "") -> dict:
         "count": len(results),
         "items": [_public(item) for item in results],
     }
-
 
 
 def _public(result: dict) -> dict:
