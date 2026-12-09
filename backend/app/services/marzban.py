@@ -97,7 +97,13 @@ class MarzbanClient:
 
     async def create_node(self, name: str, address: str, port: int = 62050,
                           api_port: int = 62051, usage_coefficient: float = 1.0,
-                          add_as_new_host: bool = True) -> dict:
+                          add_as_new_host: bool = False) -> dict:
+        """`add_as_new_host` по умолчанию выключен: хост в подписке — решение
+
+        владельца панели. Marzban с `true` создаёт хост с адресом ноды
+        асинхронно, и если машину успевают заменить, в подписке остаётся
+        мёртвая запись со старым IP.
+        """
         payload = {
             "name": name,
             "address": address,
@@ -119,7 +125,7 @@ class MarzbanClient:
 
     async def ensure_node(self, name: str, address: str, port: int = 62050,
                           api_port: int = 62051, usage_coefficient: float = 1.0,
-                          add_as_new_host: bool = True) -> tuple[dict, bool]:
+                          add_as_new_host: bool = False) -> tuple[dict, bool]:
         """Вернуть ноду с таким именем: создать новую или перевести старую.
 
         Пересоздание машины (Aeza) сохраняет имя ноды, поэтому `POST /api/node`
