@@ -402,6 +402,26 @@ tr:last-child td { border-bottom: none; }
 .pipe-state.error { border-color: #6b2434; color: #ffc1c1; }
 .pipe-state.error .pipe-dot { background: var(--err); }
 
+/* Вкладки параллельных замен: одна нода — одна вкладка, пока идёт пайп.
+   В шапке карточки видно, сколько замен в работе и чем каждая закончилась. */
+.pipe-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 12px; }
+.pipe-tab {
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 5px 10px; border-radius: var(--radius-pill);
+  border: 1px solid var(--line); background: #0b1320; color: var(--muted);
+  font-size: 12.5px; line-height: 1; cursor: pointer;
+}
+.pipe-tab:hover { border-color: #2b4a7a; color: var(--text); }
+.pipe-tab.active { border-color: #3f6fbb; background: #12213a; color: var(--text); }
+.pipe-tab-dot {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: 0 0 auto;
+}
+.pipe-tab.running .pipe-tab-dot { background: var(--accent); animation: pipe-pulse 1.4s ease-out infinite; }
+.pipe-tab.done .pipe-tab-dot { background: var(--ok); }
+.pipe-tab.error .pipe-tab-dot { background: var(--err); }
+.pipe-tab.done { color: #9fe7c1; }
+.pipe-tab.error { color: #ffb3b3; }
+
 /* Полоса прогресса: ширина едет плавно, блик показывает «живость». */
 .pipe-bar {
   position: relative; height: 7px; border-radius: var(--radius-pill);

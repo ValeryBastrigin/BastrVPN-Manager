@@ -192,22 +192,36 @@ class ReplaceIn(BaseModel):
 
 
 @router.post("/replace")
-async def start_replace(payload: ReplaceIn) -> dict:
+async def start_replace(payload: ReplaceIn,
+                        db: Session = Depends(get_session)) -> dict:
     """Кнопка «Заменить»: провайдер → DNS → Marzban → проверка туннеля.
 
     Детекции блокировок здесь нет — только ручной запуск. Задача возвращается
     сразу, прогресс виден в журнале (SSE) и в GET /replace/{id}.
+
+    Замены идут параллельно: блокируется только повторная замена той же ноды и
+    превышение лимита «Замен одновременно» (настройка `replace_parallel_limit`).
     """
     address = (payload.address or "").strip()
     if not address:
         raise HTTPException(status_code=400, detail="Укажите IP или домен ноды")
     if not payload.dry_run:
-        busy = replace_service.running()
-        if busy:
+        same = replace_service.running(address)
+        if same:
             raise HTTPException(
                 status_code=409,
-                detail=f"Уже идёт замена для {busy.address} — дождитесь завершения",
+                detail=f"Замена для {address} уже идёт — дождитесь завершения",
             )
+        limit = settings_store.get_int(db, "replace_parallel_limit", 3)
+        if limit > 0:
+            active = replace_service.running_count()
+            if active >= limit:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Уже идут {active} замены — параллельный лимит {limit}. "
+                           "Дождитесь завершения одной из них или поднимите лимит "
+                           "в «Настройки → Авторотация».",
+                )
     job = replace_service.start(address, payload.strategy, payload.dry_run)
     return {"job": job.as_dict()}
 

@@ -189,6 +189,15 @@ function rotationBlock(limits: RotationLimits | null, result: Result): string {
   return "";
 }
 
+// Состояние одной замены: у каждой ноды своя вкладка в панели «Замена IP».
+// Пайпы при этом идут параллельно, поэтому держим массив, а не одну задачу.
+type Panel = {
+  address: string;
+  job: ReplaceJob | null;
+  steps: ReplaceStep[];
+  log: string[];
+};
+
 export default function Checker() {
   const [link, setLink] = useState("");
   const [data, setData] = useState<{ batch_id: string; mode: string; results: Result[] }>({
@@ -199,11 +208,13 @@ export default function Checker() {
   const [error, setError] = useState("");
   const [sub, setSub] = useState<Subscription | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  // Ход замены IP по кнопке: текущая задача + последние строки журнала.
-  const [replacing, setReplacing] = useState<{
-    address: string; job: ReplaceJob | null; steps: ReplaceStep[];
-  } | null>(null);
-  const [replaceLog, setReplaceLog] = useState<string[]>([]);
+  // Ход замены IP по кнопке: каждая нода — своя вкладка. Пайпы идут
+  // параллельно, поэтому одновременно может быть открыто несколько панелей.
+  const [panels, setPanels] = useState<Panel[]>([]);
+  const [activePanel, setActivePanel] = useState("");
+  // Адреса, чью вкладку оператор скрыл, но пайп ещё идёт: кнопку «Заменить»
+  // для них держим заблокированной.
+  const [runningHidden, setRunningHidden] = useState<string[]>([]);
   // Предполётные ограничения: дневной лимит и cooldown по серверам.
   const [limits, setLimits] = useState<RotationLimits | null>(null);
 
@@ -231,21 +242,23 @@ export default function Checker() {
       // Рестарт панели убивает задачу в памяти: показываем, что замена
       // прервана, а не молчим до бесконечного опроса.
       const { jobs } = await api.replaceJobs();
-      // Замена ещё идёт (вкладку перезагрузили) — подхватываем её, иначе
-      // прогресс виден только в том окне, где нажимали кнопку.
-      const active = jobs.find((job) => job.status === "running" || job.status === "pending");
-      const lost = jobs.find((job) => job.status === "error"
+      // Вкладку перезагрузили — подхватываем все активные замены и все
+      // прерванные: пайпы живут на сервере, и их может быть несколько.
+      const live = jobs.filter((job) => job.status === "running" || job.status === "pending");
+      const lost = jobs.filter((job) => job.status === "error"
         && job.message.includes("перезапускалась"));
-      if (lost) {
-        setReplacing({ address: lost.address, job: lost, steps: lost.steps });
-        setNote(
-          `Замена ${lost.address} прервана перезапуском панели: ` +
-          `${lost.old_ip || "?"} → ${lost.new_ip || "новый IP не подтверждён"}`
-        );
-      } else if (active) {
-        setReplacing({ address: active.address, job: active, steps: active.steps });
-        setNote(`Замена ${active.address}: ${active.step || "выполняется"}…`);
-        void followReplace(active.id, active.address);
+      const restore = [...live, ...lost].slice(0, 6);
+      if (restore.length) {
+        setPanels(restore.map((job) => ({
+          address: job.address, job, steps: job.steps, log: [],
+        })));
+        const first = restore[0];
+        setActivePanel(first.address);
+        setNote(live.length
+          ? `Замен в работе: ${live.length} — ${live.map((job) => job.address).join(", ")}`
+          : `Замена ${first.address} прервана перезапуском панели: `
+            + `${first.old_ip || "?"} → ${first.new_ip || "новый IP не подтверждён"}`);
+        for (const job of live) void followReplace(job.id, job.address);
       }
     } catch {
       // журнал замен недоступен — не мешаем работе чекера
@@ -339,9 +352,50 @@ export default function Checker() {
     }
   }
 
+  // Вкладки панели замены: одна нода — одна вкладка, upsert по адресу.
+  function upsertPanel(address: string, patch: Partial<Panel>) {
+    setPanels((prev) => {
+      const index = prev.findIndex((item) => item.address === address);
+      if (index < 0) {
+        return [...prev, { address, job: null, steps: [], log: [], ...patch }];
+      }
+      const next = [...prev];
+      next[index] = { ...next[index], ...patch };
+      return next;
+    });
+  }
+
+  // Опрос задачи обновляет только открытые вкладки: иначе «Скрыть» возвращало
+  // бы панель на место следующим же тиком.
+  function updatePanel(address: string, patch: Partial<Panel>) {
+    setPanels((prev) => prev.map((item) => (
+      item.address === address ? { ...item, ...patch } : item
+    )));
+  }
+
+  // Кнопка блокируется только у ноды с активной заменой — остальные свободны.
+  // Скрытые вкладки тоже считаются: пайп живёт на сервере, повторный запуск
+  // той же ноды всё равно получит 409.
+  function rowBusy(address: string): boolean {
+    return runningHidden.includes(address) || panels.some((panel) => panel.address === address
+      && (!panel.job || panel.job.status === "running" || panel.job.status === "pending"));
+  }
+
+  function hidePanel(address: string) {
+    const target = panels.find((item) => item.address === address);
+    const busy = !!target
+      && (!target.job || target.job.status === "running" || target.job.status === "pending");
+    setPanels((prev) => prev.filter((item) => item.address !== address));
+    if (busy) {
+      setRunningHidden((hidden) => (hidden.includes(address) ? hidden : [...hidden, address]));
+    }
+    setActivePanel("");
+  }
+
   async function replaceIp(result: Result) {
     // Детекции нет: решение принимает человек, кнопка только исполняет пайп.
     const target = result.address;
+    if (rowBusy(target)) return;
     // Лимит и cooldown пере-считываем прямо перед запуском: страница могла
     // висеть открытой, пока в другом окне уже прошла замена.
     let snapshot = limits;
@@ -360,20 +414,24 @@ export default function Checker() {
     const agreed = window.confirm(replaceConfirmText(result, target));
     if (!agreed) return;
     setError("");
-    setReplaceLog([]);
-    setReplacing({ address: target, job: null, steps: [] });
+    upsertPanel(target, { job: null, steps: [], log: [] });
+    setActivePanel(target);
     setNote(needsRecreate(result)
       ? `Пересоздание машины для ${target}: удаляю старую и заказываю новую…`
       : `Замена IP для ${target}: запускаю…`);
     try {
       const { job } = await api.replaceIp(target, false,
         needsRecreate(result) ? "recreate" : "");
-      setReplacing({ address: target, job, steps: job.steps });
-      await followReplace(job.id, target);
+      upsertPanel(target, { job, steps: job.steps });
+      setRunningHidden((hidden) => hidden.filter((item) => item !== target));
+      // Пайп не ждём: следующую ноду можно запускать сразу — замены идут
+      // параллельно, а прогресс каждой виден на её вкладке.
+      void followReplace(job.id, target);
     } catch (err: any) {
       setError(err.message);
       setNote("");
-      setReplacing(null);
+      setPanels((prev) => prev.filter((item) => item.address !== target));
+      setActivePanel((current) => (current === target ? "" : current));
     }
   }
 
@@ -393,25 +451,29 @@ export default function Checker() {
           setError("Сессия истекла: войдите в панель заново. Замена при этом могла "
             + "продолжиться на сервере — после входа проверьте адрес в чекере "
             + "и журнал задач «Замена IP».");
-          setReplacing(null);
+          setPanels((prev) => prev.filter((item) => item.address !== target));
+          setRunningHidden((hidden) => hidden.filter((item) => item !== target));
           return;
         }
         // Панель перезапускалась: журнал в памяти пропал. Честно говорим об
         // этом и снимаем блокировку с кнопок, а не крутим опрос до таймаута.
         setError(`Журнал замены потерян (панель перезапускалась): ${err.message}. `
           + "Проверьте адрес в провайдере и, если IP уже сменился, повторите проверку.");
-        setReplacing(null);
+        setPanels((prev) => prev.filter((item) => item.address !== target));
+        setRunningHidden((hidden) => hidden.filter((item) => item !== target));
         return;
       }
       const job = res.job;
-      setReplacing({ address: target, job, steps: job.steps });
-      // Панель показывает последние 24 строки, поэтому отдаём весь журнал,
-      // кроме служебного маркера конца стрима.
-      setReplaceLog(res.log.filter((line) => line !== "__done__"));
+      updatePanel(target, {
+        job,
+        steps: job.steps,
+        log: res.log.filter((line) => line !== "__done__"),
+      });
       const last = job.steps[job.steps.length - 1];
       const verb = job.strategy === "recreate" ? "Пересоздание" : "Замена";
       if (last) setNote(`${verb} ${target}: ${last.name} — ${last.detail || job.step}`);
       if (job.status === "done" || job.status === "error") {
+        setRunningHidden((hidden) => hidden.filter((item) => item !== target));
         setNote(
           job.status === "done"
             ? `${verb} ${target}: ${job.message || `${job.old_ip} → ${job.new_ip}`}`
@@ -433,10 +495,18 @@ export default function Checker() {
   }
 
   const rows = mergeByAddress(data.results.filter((row) => row.address));
-  // Для панели «Замена IP»: чей это адрес и какую машину пойдёт менять пайп.
-  const replacingRow = replacing
-    ? rows.find((row) => row.address === replacing.address)
+  // Панель «Замена IP»: активная вкладка, её нода и список вкладок. Активная
+  // вкладка всегда есть, пока открыта хотя бы одна замена.
+  const activeRow = panels.find((panel) => panel.address === activePanel) ?? panels[0];
+  const panelRow = activeRow
+    ? rows.find((row) => row.address === activeRow.address)
     : undefined;
+  const panelTabs = panels.map((panel) => ({
+    address: panel.address,
+    state: (!panel.job || panel.job.status === "running" || panel.job.status === "pending")
+      ? "running" as const
+      : panel.job.status === "done" ? "done" as const : "error" as const,
+  }));
 
   return (
     <div>
@@ -449,21 +519,23 @@ export default function Checker() {
       {error && <div className="alert err">{error}</div>}
       {note && <div className="alert info">{note}</div>}
 
-      {replacing && (
+      {activeRow && (
         <ReplacePanel
-          address={replacing.address}
-          host={replacingRow?.provider_label
+          address={activeRow.address}
+          host={panelRow?.provider_label
             ? {
-              label: hostLabel(replacingRow),
-              detail: hostDetail(replacingRow),
-              hint: hostHint(replacingRow),
+              label: hostLabel(panelRow),
+              detail: hostDetail(panelRow),
+              hint: hostHint(panelRow),
             }
             : null}
-          job={replacing.job}
-          steps={replacing.steps}
-          log={replaceLog}
-          onHide={() => setReplacing(null)}
-          onRetry={replacingRow ? () => replaceIp(replacingRow) : undefined}
+          job={activeRow.job}
+          steps={activeRow.steps}
+          log={activeRow.log}
+          tabs={panelTabs}
+          onSelect={setActivePanel}
+          onHide={() => hidePanel(activeRow.address)}
+          onRetry={panelRow ? () => replaceIp(panelRow) : undefined}
         />
       )}
 
@@ -556,9 +628,6 @@ export default function Checker() {
             <tbody>
               {rows.map((result) => {
                 const block = rotationBlock(limits, result);
-                const busyRow = !!replacing
-                  && replacing.job?.status !== "done"
-                  && replacing.job?.status !== "error";
                 return (
                 <tr key={result.address}>
                   <td
@@ -629,7 +698,7 @@ export default function Checker() {
                       <button
                         className="btn ghost sm"
                         onClick={() => replaceIp(result)}
-                        disabled={busyRow || !!block}
+                        disabled={!!block || rowBusy(result.address)}
                         title={block
                           ? `Заменить пока нельзя: ${block}`
                           : needsRecreate(result)
@@ -638,8 +707,7 @@ export default function Checker() {
                               + "(платно, 10–25 минут)"
                             : "Заменить IP: провайдер → DNS → Marzban → проверка туннеля"}
                       >
-                        {replacing?.address === result.address
-                          && replacing.job?.status === "running" ? "Меняю…" : "Заменить"}
+                        {rowBusy(result.address) ? "Меняю…" : "Заменить"}
                       </button>
                       <button className="btn ghost sm" onClick={() => mark(result, "blocked_by_rkn")}>
                         блок

@@ -136,11 +136,20 @@ type Props = {
   job: ReplaceJob | null;
   steps: ReplaceStep[];
   log: string[];
+  // Параллельные замены живут вкладками: у каждой ноды свой пайп и свой журнал.
+  tabs?: { address: string; state: "running" | "done" | "error" }[];
+  onSelect?: (address: string) => void;
   onHide: () => void;
   onRetry?: () => void;
 };
 
-export default function ReplacePanel({ address, host, job, steps, log, onHide, onRetry }: Props) {
+// Вкладка — это адрес ноды; длинный домен в узкой карточке не помещается.
+function tabLabel(address: string): string {
+  return address.replace(/\.bastrvpn\.site$/, "");
+}
+
+export default function ReplacePanel({ address, host, job, steps, log, tabs, onSelect,
+                                      onHide, onRetry }: Props) {
   const stages = useMemo(() => buildStages(steps, job), [steps, job]);
   const done = stages.filter((stage) => stage.state === "done").length;
   const percent = stages.length ? Math.round((done / stages.length) * 100) : 0;
@@ -188,6 +197,25 @@ export default function ReplacePanel({ address, host, job, steps, log, onHide, o
           )}
         </span>
       </div>
+
+      {tabs && tabs.length > 1 && (
+        <div className="pipe-tabs" role="tablist" aria-label="Идущие замены">
+          {tabs.map((tab) => (
+            <button
+              key={tab.address}
+              role="tab"
+              type="button"
+              aria-selected={tab.address === address}
+              className={`pipe-tab ${tab.state}${tab.address === address ? " active" : ""}`}
+              onClick={() => onSelect?.(tab.address)}
+              title={tab.address}
+            >
+              <span className="pipe-tab-dot" aria-hidden />
+              <span className="mono">{tabLabel(tab.address)}</span>
+            </button>
+          ))}
+        </div>
+      )}
 
       {host?.label && (
         <p className="muted small" style={{ margin: "0 0 12px" }} title={host.hint}>

@@ -86,9 +86,15 @@ def _guard(db: Session, settings: dict, provider: str, server_id: str) -> None:
         # («Datetime values must have timezone information»).
         today = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
         rows = db.exec(select(RotationLog).where(RotationLog.created_at >= today)).all()
-        if len([r for r in rows if r.status != "error"]) >= limit:
+        used = len([r for r in rows if r.status != "error"])
+        # Параллельные замены проходят проверку одновременно и ещё не успевают
+        # записать RotationLog, поэтому считаем и активные пайпы: иначе три
+        # запуска при лимите 1 прошли бы все.
+        from . import replace as replace_service  # локально: replace импортирует нас
+        active = replace_service.running_count()
+        if used + active > limit:
             raise ProviderError(
-                f"дневной лимит ротаций исчерпан ({limit}); "
+                f"дневной лимит ротаций исчерпан ({min(used + active, limit)} из {limit}); "
                 "отключить — «Настройки → Авторотация → Лимит ротаций в сутки» = 0"
             )
     cooldown = settings_store.get_int(db, "rotation_cooldown_hours", 6)

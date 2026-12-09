@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from uuid import uuid4
@@ -32,6 +33,14 @@ from .providers.registry import get_provider
 from .subparser import parse_subscription
 
 JOBS: dict[str, ReplaceJob] = {}
+# Журнал пишется из нескольких задач сразу (замены идут параллельно), поэтому
+# снимок на диск делаем под локом и через временный файл: иначе два потока
+# перетирали друг другу JSON и он мог остаться обрезанным.
+_SAVE_LOCK = threading.Lock()
+# Заказ у провайдера — операция «удалить + заказать»: у Aeza лимит 5 машин в
+# аккаунте, у Hostes кабинет занят провижинингом, поэтому эти шаги выполняются
+# по одному на провайдера. Деплой ноды при этом идёт параллельно.
+_ORDER_LOCKS: dict[str, asyncio.Lock] = {}
 # Шаги уходят и в SSE (UI), и в обычный лог: `docker logs -f bastrvpn-panel`
 # показывает тот же прогресс, когда панель открыта без браузера.
 logger = logging.getLogger("replace")
@@ -69,12 +78,21 @@ class ReplaceJob:
 
 
 def save_jobs() -> None:
-    """Снимок журнала на диск: 20 последних задач вполне хватает."""
+    """Снимок журнала на диск: 20 последних задач вполне хватает.
+
+    Замены идут параллельно, поэтому пишем под локом и через временный файл:
+    запись «в лоб» из двух задач оставляла на диске перетёртый JSON, и после
+    рестарта журнал не поднимался.
+    """
     try:
         config.data_dir.mkdir(parents=True, exist_ok=True)
-        snapshot = {key: job.as_dict()
-                    for key, job in list(JOBS.items())[-20:]}
-        JOBS_FILE.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+        with _SAVE_LOCK:
+            snapshot = {key: job.as_dict()
+                        for key, job in list(JOBS.items())[-20:]}
+            payload = json.dumps(snapshot, ensure_ascii=False)
+            tmp = JOBS_FILE.with_suffix(".tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            tmp.replace(JOBS_FILE)
     except OSError as exc:  # noqa: BLE001
         log_line = f"replace: не удалось сохранить журнал задач ({exc})"
         print(log_line)
@@ -468,20 +486,24 @@ async def _recreate(job: ReplaceJob, db: Session, settings: dict, node: ServerNo
     quote = await provider.order_preview(config)
     mark(job, "цена", "ok", _quote_summary(quote, config))
 
-    known = {item.id for item in await provider.list_servers()}
+    # Заказы у провайдера — по одному: у Aeza в аккаунте лимит 5 машин (две
+    # параллельные замены дали бы 6 и отказ), у Hostes кабинет занят
+    # провижинингом. Остальные шаги (DNS, Marzban, деплой ноды) идут параллельно.
+    async with _order_lock(provider.key):
+        known = {item.id for item in await provider.list_servers()}
 
-    await provider.delete_server(node.provider_server_id)
-    if not await provider.wait_gone(node.provider_server_id):
-        raise ProviderError(
-            f"{label}: сервер #{node.provider_server_id} не исчез из аккаунта — "
-            "заказ новой машины может упереться в лимит, поэтому пайп остановлен. "
-            f"Проверьте сервис в ЛК {label}"
-        )
-    mark(job, "удаление машины", "ok",
-         f"#{node.provider_server_id} удалён — старый адрес {old_ip} отпущен")
+        await provider.delete_server(node.provider_server_id)
+        if not await provider.wait_gone(node.provider_server_id):
+            raise ProviderError(
+                f"{label}: сервер #{node.provider_server_id} не исчез из аккаунта — "
+                "заказ новой машины может упереться в лимит, поэтому пайп остановлен. "
+                f"Проверьте сервис в ЛК {label}"
+            )
+        mark(job, "удаление машины", "ok",
+             f"#{node.provider_server_id} удалён — старый адрес {old_ip} отпущен")
 
-    await provider.create_server(
-        config, name=node.name or config.get("name") or f"node-{old_ip}")
+        await provider.create_server(
+            config, name=node.name or config.get("name") or f"node-{old_ip}")
     fresh = await provider.wait_new_server(known, on_tick=lambda text: log(job, text))
     if not fresh:
         raise ProviderError(
@@ -588,12 +610,32 @@ def start(address: str, strategy: str = "change_ip",
 
 
 def running(address: str = "") -> ReplaceJob | None:
-    """Идущая задача — вторая замена одновременно не запускается."""
+    """Активная задача: с `address` — только по этой ноде, без — любая."""
     for job in JOBS.values():
         if job.status in ("pending", "running"):
             if not address or job.address == address:
                 return job
     return None
+
+
+def running_count() -> int:
+    """Сколько замен идёт прямо сейчас — для лимита «Замен одновременно»."""
+    return sum(1 for job in JOBS.values() if job.status in ("pending", "running"))
+
+
+def _order_lock(provider_key: str) -> asyncio.Lock:
+    """Лок на заказ у провайдера: удаление и покупка — по одной за раз.
+
+    Параллельные замены разных нод ускоряются за счёт деплоя, но сами заказы
+    остаются последовательными: у Aeza лимит 5 машин в аккаунте (две замены
+    сразу = 6 машин и отказ), у Hostes кабинет отвечает 503, пока занят
+    предыдущим провижинингом.
+    """
+    lock = _ORDER_LOCKS.get(provider_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ORDER_LOCKS[provider_key] = lock
+    return lock
 
 
 async def run(job: ReplaceJob) -> None:
