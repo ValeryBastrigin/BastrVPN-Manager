@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
 import { api, SettingsField } from "../api";
 
-export default function Settings() {
+interface Props {
+  /** Логин текущей сессии — показываем в блоке «Аккаунт». */
+  user: string;
+  onLogout: () => void | Promise<void>;
+}
+
+export default function Settings({ user, onLogout }: Props) {
   const [fields, setFields] = useState<SettingsField[]>([]);
   const [groups, setGroups] = useState<string[]>([]);
   const [values, setValues] = useState<Record<string, string>>({});
@@ -191,6 +197,30 @@ export default function Settings() {
           </div>
         </div>
       ))}
+
+      <div className="settings-group">
+        <h2>Аккаунт</h2>
+        <div className="card account-card">
+          <div className="account-row">
+            <span className="account-avatar" aria-hidden="true">
+              {(user.trim()[0] || "?").toUpperCase()}
+            </span>
+            <div className="account-id">
+              <b>{user}</b>
+              <span className="muted small">администратор панели</span>
+            </div>
+            <span className="spacer" />
+            <button className="btn danger" onClick={() => void onLogout()}>
+              Выйти из аккаунта
+            </button>
+          </div>
+          <p className="help account-hint">
+            Сессия хранится в cookie панели. После выхода понадобится логин и пароль
+            из <code>.env</code> сервера.
+          </p>
+        </div>
+      </div>
     </div>
   );
 }
+

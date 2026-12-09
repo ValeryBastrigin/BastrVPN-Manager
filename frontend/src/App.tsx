@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type SVGProps } from "react";
 import { api } from "./api";
 import Login from "./pages/Login";
 import AutoNode from "./pages/AutoNode";
@@ -8,10 +8,11 @@ import Settings from "./pages/Settings";
 
 type Page = "autonode" | "checker" | "notifications" | "settings";
 
-const NAV: { id: Page; label: string; icon: string }[] = [
-  { id: "autonode", label: "Автонода", icon: "🚀" },
-  { id: "checker", label: "IP-чекер", icon: "📡" },
-  { id: "notifications", label: "Уведомления", icon: "🔔" },
+const NAV: { id: Page; label: string }[] = [
+  { id: "autonode", label: "Автонода" },
+  { id: "checker", label: "IP-чекер" },
+  { id: "notifications", label: "Уведомления" },
+  { id: "settings", label: "Настройки" },
 ];
 
 const TITLES: Record<Page, string> = {
@@ -21,22 +22,54 @@ const TITLES: Record<Page, string> = {
   settings: "Настройки",
 };
 
-function BurgerIcon({ open }: { open: boolean }) {
+const ICON_PROPS: SVGProps<SVGSVGElement> = {
+  width: 21,
+  height: 21,
+  viewBox: "0 0 24 24",
+  fill: "none",
+  stroke: "currentColor",
+  strokeWidth: 1.9,
+  strokeLinecap: "round",
+  strokeLinejoin: "round",
+  "aria-hidden": true,
+};
+
+/** Иконки нижней панели: контурные, в одном весе штриха. */
+function NavIcon({ name }: { name: Page }) {
+  if (name === "autonode") {
+    return (
+      <svg {...ICON_PROPS}>
+        <path d="M12 3 3 8l9 5 9-5-9-5Z" />
+        <path d="M3 13.2 12 18l9-4.8" />
+      </svg>
+    );
+  }
+  if (name === "checker") {
+    return (
+      <svg {...ICON_PROPS}>
+        <path d="M3 12h3.4l2.4 7 4.2-14 2.4 7H21" />
+      </svg>
+    );
+  }
+  if (name === "notifications") {
+    return (
+      <svg {...ICON_PROPS}>
+        <path d="M18.2 8.4a6.2 6.2 0 1 0-12.4 0c0 6.2-2.6 6.2-2.6 8.2h17.6c0-2-2.6-2-2.6-8.2Z" />
+        <path d="M10.1 20.4a2.2 2.2 0 0 0 3.8 0" />
+      </svg>
+    );
+  }
   return (
-    <svg width="22" height="22" viewBox="0 0 24 24" fill="none"
-         stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
-      {open ? (
-        <>
-          <path d="M5 5l14 14" />
-          <path d="M19 5L5 19" />
-        </>
-      ) : (
-        <>
-          <path d="M4 6h16" />
-          <path d="M4 12h16" />
-          <path d="M4 18h16" />
-        </>
-      )}
+    <svg {...ICON_PROPS}>
+      <path d="M4 21v-6" />
+      <path d="M4 11V3" />
+      <path d="M12 21v-9" />
+      <path d="M12 8V3" />
+      <path d="M20 21v-4" />
+      <path d="M20 13V3" />
+      <path d="M1.6 15h4.8" />
+      <path d="M9.6 8h4.8" />
+      <path d="M17.6 17h4.8" />
     </svg>
   );
 }
@@ -45,7 +78,6 @@ export default function App() {
   const [user, setUser] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const [page, setPage] = useState<Page>("autonode");
-  const [menuOpen, setMenuOpen] = useState(false);
   const [unread, setUnread] = useState(0);
 
   useEffect(() => {
@@ -56,8 +88,8 @@ export default function App() {
       .finally(() => setReady(true));
   }, []);
 
-  // Бейдж непрочитанных в меню: лёгкий запрос раз в минуту, чтобы счётчик
-  // обновлялся и на других страницах (события пишет бэкенд, а не UI).
+  // Бейдж непрочитанных на нижней вкладке: лёгкий запрос раз в минуту, чтобы
+  // счётчик обновлялся и на других страницах (события пишет бэкенд, а не UI).
   useEffect(() => {
     if (!user) return;
     let alive = true;
@@ -76,26 +108,21 @@ export default function App() {
     };
   }, [user, page]);
 
-  // Меню-шторка на телефоне: Esc закрывает, скролл страницы блокируется,
-  // чтобы жест не «проваливался» под оверлей.
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenuOpen(false);
-    };
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.body.style.overflow = previous;
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [menuOpen]);
-
+  // Меню больше нет — навигация в нижней панели. Esc-обработчик и блокировка
+  // скролла были нужны шторке, поэтому эффект удалён вместе с ней.
   function go(next: Page) {
     setPage(next);
-    setMenuOpen(false);
     window.scrollTo({ top: 0, behavior: "auto" });
+  }
+
+  async function logout() {
+    try {
+      await api.logout();
+    } finally {
+      setUser(null);
+      setPage("autonode");
+      setUnread(0);
+    }
   }
 
   if (!ready) return <div className="center muted">Загрузка…</div>;
@@ -104,82 +131,56 @@ export default function App() {
   return (
     <div className="app">
       <header className="topbar">
-        <button
-          className="icon-btn burger"
-          onClick={() => setMenuOpen((open) => !open)}
-          aria-label={menuOpen ? "Закрыть меню" : "Открыть меню"}
-          aria-expanded={menuOpen}
-          aria-controls="app-sidebar"
-        >
-          <BurgerIcon open={menuOpen} />
-        </button>
         <div className="topbar-brand">
           <span className="dot" />
+          <span className="topbar-name">
+            BastrVPN <span className="brand-soft">Manager</span>
+          </span>
+          <span className="topbar-sep" aria-hidden="true" />
           <span className="topbar-title">{TITLES[page]}</span>
         </div>
         <span className="topbar-user mono">{user}</span>
       </header>
 
-      <aside id="app-sidebar" className={`sidebar${menuOpen ? " open" : ""}`}>
-        <div className="brand">
-          <span className="dot" />
-          BastrVPN <span className="brand-soft">Manager</span>
-        </div>
-        <nav className="nav">
-          {NAV.map((item) => (
-            <button
-              key={item.id}
-              className={`nav-item ${page === item.id ? "active" : ""}`}
-              onClick={() => go(item.id)}
-            >
-              <span>{item.icon}</span>
-              {item.label}
-              {item.id === "notifications" && unread > 0 && (
-                <span className="nav-badge" aria-label={`${unread} непрочитанных`}>
-                  {unread > 99 ? "99+" : unread}
-                </span>
-              )}
-            </button>
-          ))}
-        </nav>
-        <div className="sidebar-bottom">
-          <button
-            className={`nav-item ${page === "settings" ? "active" : ""}`}
-            onClick={() => go("settings")}
-          >
-            <span>⚙️</span>Настройки
-          </button>
-          <button
-            className="nav-item ghost"
-            onClick={async () => {
-              try {
-                await api.logout();
-              } finally {
-                setUser(null);
-                setMenuOpen(false);
-              }
-            }}
-          >
-            <span>⏏</span>Выйти ({user})
-          </button>
-        </div>
-      </aside>
-
-      {menuOpen && (
-        <button
-          className="scrim"
-          onClick={() => setMenuOpen(false)}
-          aria-label="Закрыть меню"
-          tabIndex={-1}
-        />
-      )}
-
       <main className="main">
         {page === "autonode" && <AutoNode />}
         {page === "checker" && <Checker />}
         {page === "notifications" && <Notifications onUnread={setUnread} />}
-        {page === "settings" && <Settings />}
+        {page === "settings" && <Settings user={user} onLogout={logout} />}
       </main>
+
+      {/* Нижняя панель в стиле мобильных приложений: всегда под большим пальцем,
+          подложка полупрозрачная с блюром, чтобы контент читался под ней. */}
+      <nav className="tabbar" aria-label="Разделы">
+        {NAV.map((item) => {
+          const active = page === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              className={`tab${active ? " active" : ""}`}
+              onClick={() => go(item.id)}
+              aria-current={active ? "page" : undefined}
+              aria-label={
+                item.id === "notifications" && unread > 0
+                  ? `${item.label}, непрочитанных: ${unread}`
+                  : item.label
+              }
+            >
+              <span className="tab-icon">
+                <NavIcon name={item.id} />
+                {item.id === "notifications" && unread > 0 && (
+                  <span className="tab-badge" aria-hidden="true">
+                    {unread > 99 ? "99+" : unread}
+                  </span>
+                )}
+              </span>
+              <span className="tab-label">{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
     </div>
   );
 }
+

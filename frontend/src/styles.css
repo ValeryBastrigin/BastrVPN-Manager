@@ -49,14 +49,22 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .mono { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; }
 input.check { width: 22px; height: 22px; accent-color: var(--accent); flex: 0 0 auto; }
 
-.app { display: grid; grid-template-columns: 268px minmax(0, 1fr); min-height: 100vh; }
+/* Навигация живёт в нижней панели, поэтому у страницы один столбец.
+   Снизу резервируем место под плавающую панель: иначе последние карточки
+   уходят под неё и до них не доскроллить. */
+.app {
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding-bottom: calc(104px + env(safe-area-inset-bottom));
+}
 
-/* Верхний бар — только для телефона/планшета, на десктопе скрыт. */
+/* Верхний бар: бренд, текущий раздел и логин. Бургера больше нет — он был
+   нужен только сайдбару, а разделы переехали в нижнюю панель. */
 .topbar {
-  display: none;
+  display: flex;
   align-items: center;
   gap: 12px;
-  padding: 10px 14px;
+  padding: 10px 18px;
   padding-top: calc(10px + env(safe-area-inset-top));
   position: sticky;
   top: 0;
@@ -65,44 +73,80 @@ input.check { width: 22px; height: 22px; accent-color: var(--accent); flex: 0 0 
   backdrop-filter: blur(16px) saturate(140%);
   border-bottom: 1px solid var(--line);
 }
-.topbar-brand { display: flex; align-items: center; gap: 8px; font-weight: 700; letter-spacing: .2px; }
-.topbar-title { font-size: 17px; }
-.topbar-user { margin-left: auto; color: var(--muted); font-size: 12px; max-width: 34vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.burger { flex: 0 0 auto; }
-
-.sidebar {
-  display: flex; flex-direction: column; gap: 18px;
-  padding: 20px 16px; border-right: 1px solid var(--line);
-  background: linear-gradient(180deg, rgba(14, 21, 33, .96), rgba(6, 9, 16, .98));
-  position: sticky; top: 0; height: 100vh;
-  z-index: 50;
-}
-.scrim { display: none; }
-.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; letter-spacing: .2px; font-size: 16px; }
+.topbar-brand { display: flex; align-items: center; gap: 9px; min-width: 0; font-weight: 700; letter-spacing: .2px; }
+.topbar-name { font-size: 14px; white-space: nowrap; }
+.topbar-sep { width: 1px; height: 16px; background: var(--line); flex: 0 0 auto; }
+.topbar-title { font-size: 15px; font-weight: 600; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-user { margin-left: auto; color: var(--muted); font-size: 12px; max-width: 30vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .brand-soft { color: var(--muted); font-weight: 500; margin-left: 2px; }
 .dot {
   width: 10px; height: 10px; border-radius: 50%;
   background: var(--accent); box-shadow: 0 0 14px rgba(91, 140, 255, .85);
+  flex: 0 0 auto;
 }
 
-.nav { display: flex; flex-direction: column; gap: 4px; }
-.nav-item {
-  display: flex; align-items: center; gap: 10px; width: 100%;
-  min-height: var(--tap);
-  padding: 11px 13px; border-radius: var(--radius-sm); border: 1px solid transparent;
-  background: transparent; color: var(--muted); cursor: pointer; text-align: left;
-  font-size: 15px;
-  transition: background .15s, color .15s, border-color .15s;
+/* ---------- Нижняя панель навигации ----------
+   Плавающая «пилюля» по центру: на телефоне почти во всю ширину, на десктопе
+   компактная. Полупрозрачная подложка с блюром — как в мобильных приложениях:
+   разделы всегда под большим пальцем, тянуться к верхнему углу не нужно. */
+.tabbar {
+  position: fixed;
+  z-index: 90;
+  left: 50%;
+  bottom: calc(14px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  display: flex;
+  gap: 4px;
+  width: min(468px, calc(100vw - 24px));
+  padding: 6px;
+  border-radius: var(--radius-lg);
+  border: 1px solid rgba(255, 255, 255, .08);
+  background: rgba(11, 17, 27, .62);
+  backdrop-filter: blur(22px) saturate(170%);
+  -webkit-backdrop-filter: blur(22px) saturate(170%);
+  box-shadow: 0 22px 44px -22px rgba(0, 0, 0, .95), inset 0 1px 0 rgba(255, 255, 255, .06);
 }
-.nav-item:hover { background: rgba(91, 140, 255, .08); color: var(--text); }
-.nav-item.active {
-  background: linear-gradient(180deg, rgba(91, 140, 255, .18), rgba(58, 106, 214, .12));
-  border-color: rgba(91, 140, 255, .38);
+.tab {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 54px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 3px;
+  padding: 7px 4px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color .16s ease, background .16s ease, border-color .16s ease, transform .12s ease;
+}
+.tab:hover { color: var(--text); background: rgba(91, 140, 255, .09); }
+.tab:active { transform: scale(.96); }
+.tab:focus-visible { outline: none; box-shadow: var(--ring); }
+.tab.active {
   color: #eef4ff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .06), 0 10px 24px -20px rgba(91, 140, 255, .9);
+  background: linear-gradient(180deg, rgba(91, 140, 255, .22), rgba(58, 106, 214, .13));
+  border-color: rgba(91, 140, 255, .34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .07);
 }
-.nav-item.ghost { border-color: var(--line); }
-.sidebar-bottom { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
+.tab-icon { position: relative; display: grid; place-items: center; height: 22px; }
+.tab.active .tab-icon svg { filter: drop-shadow(0 0 9px rgba(91, 140, 255, .6)); }
+.tab-label {
+  font-size: 10.5px; font-weight: 600; letter-spacing: .2px;
+  max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.tab-badge {
+  position: absolute;
+  top: -6px; right: -10px;
+  min-width: 16px; height: 16px;
+  padding: 0 4px;
+  display: grid; place-items: center;
+  font-size: 10px; font-weight: 700; font-style: normal;
+  color: #fff;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(160deg, #ff7b7b, #e0494f);
+  box-shadow: 0 0 0 2px rgba(9, 14, 22, .92), 0 6px 14px -8px rgba(255, 107, 107, .9);
+}
 
 /* Контент ограничен по ширине, но растягивается на больших мониторах и
    центрируется: раньше при развороте на весь экран карточки прижимались
@@ -140,36 +184,13 @@ h2 { font-size: 16px; margin: 0 0 12px; }
 .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
-/* ---------- Планшет / телефон: сайдбар уезжает в бургер ---------- */
+/* ---------- Планшет / телефон ---------- */
 @media (max-width: 900px) {
   body { font-size: 16px; }
-  .app { display: block; min-height: 100dvh; }
-  .topbar { display: flex; }
-
-  .sidebar {
-    position: fixed; top: 0; left: 0; bottom: 0;
-    width: min(84vw, 320px); height: 100dvh;
-    padding: calc(16px + env(safe-area-inset-top)) 14px
-             calc(16px + env(safe-area-inset-bottom));
-    overflow-y: auto; -webkit-overflow-scrolling: touch;
-    transform: translateX(-104%);
-    transition: transform .26s cubic-bezier(.32, .72, 0, 1);
-    box-shadow: none;
-    z-index: 70;
-  }
-  .sidebar.open {
-    transform: none;
-    box-shadow: 24px 0 48px rgba(0, 0, 0, .55);
-  }
-  .scrim {
-    display: block; position: fixed; inset: 0; z-index: 65;
-    background: rgba(4, 8, 14, .62);
-    border: 0; padding: 0; cursor: pointer;
-    backdrop-filter: blur(2px);
-  }
-
-  .nav-item { font-size: 16px; padding: 14px 16px; border-radius: var(--radius); }
-  .brand { font-size: 17px; }
+  .app { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
+  .topbar { padding: 8px 14px; padding-top: calc(8px + env(safe-area-inset-top)); gap: 10px; }
+  .topbar-name { font-size: 13px; }
+  .topbar-title { font-size: 14px; }
 
   .main {
     padding: 16px 14px calc(28px + env(safe-area-inset-bottom));
@@ -810,22 +831,34 @@ tr:last-child td { border-bottom: none; }
 }
 ::-webkit-scrollbar-thumb:hover { background: #33506f; background-clip: content-box; }
 
-/* --- Уведомления: бейдж в меню и лента событий --------------------------- */
+/* --- Аккаунт в настройках: карточка с логином и выходом ----------------- */
 
-.nav-badge {
-  margin-left: auto;
-  min-width: 20px;
-  height: 20px;
-  padding: 0 6px;
-  display: inline-grid;
-  place-items: center;
-  font-size: 11px;
-  font-weight: 700;
-  color: #fff;
-  border-radius: var(--radius-pill);
-  background: linear-gradient(160deg, #ff7b7b, #e0494f);
-  box-shadow: 0 6px 14px -8px rgba(255, 107, 107, .9);
+.account-card { display: flex; flex-direction: column; gap: 12px; }
+.account-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.account-avatar {
+  width: 44px; height: 44px;
+  display: grid; place-items: center;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  font-size: 18px; font-weight: 700;
+  color: #eaf1ff;
+  background: linear-gradient(160deg, rgba(91, 140, 255, .35), rgba(58, 106, 214, .18));
+  border: 1px solid rgba(91, 140, 255, .35);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .08);
 }
+.account-id { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.account-id b { font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-hint { margin: 0; max-width: 62ch; }
+.account-hint code {
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: rgba(91, 140, 255, .12);
+  border: 1px solid rgba(91, 140, 255, .18);
+}
+
+/* --- Уведомления: лента событий ----------------------------------------- */
 
 .notif-page { display: flex; flex-direction: column; gap: 16px; }
 
@@ -1201,4 +1234,28 @@ tr:last-child td { border-bottom: none; }
   .notice-details { animation: none; }
   .notice-toggle .chevron { transition: none; }
 }
+
+/* --- Нижняя панель: мобильная посадка ----------------------------------- */
+
+@media (max-width: 480px) {
+  .tabbar {
+    width: calc(100vw - 16px);
+    bottom: calc(8px + env(safe-area-inset-bottom));
+    padding: 5px;
+    border-radius: 20px;
+  }
+  .tab { min-height: 50px; border-radius: 16px; padding: 6px 3px 5px; }
+  .tab-label { font-size: 10px; }
+  .tab-icon svg { width: 20px; height: 20px; }
+  .topbar-name, .topbar-sep { display: none; }
+  .topbar { gap: 8px; }
+  .topbar-user { max-width: 42vw; }
+  .account-row .btn { width: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab { transition: none; }
+  .tab:active { transform: none; }
+}
+
 
