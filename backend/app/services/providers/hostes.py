@@ -78,6 +78,16 @@ OS_FALLBACK = {"ubuntu 24.04": "31732e29-4b38-4992-87d1-fbcb004d0ced"}
 # Заказ оплачивается часами: 1…24, больше кабинет не принимает.
 HOURS_RANGE = (1, 24)
 
+# Кабинет отвечает 502/503, когда провайдер занят провижинингом: текст ошибки
+# «Провайдер временно недоступен. Попробуйте позже» (`SERVER_CREATION_FAILED`)
+# или «Не удалось удалить сервер» (`SERVER_ACTION_FAILED`). Это транзиентные
+# ответы: без повторов пайп замены встаёт уже после удаления старой машины, и
+# нода остаётся без сервера.
+TRANSIENT_STATUS = {502, 503, 504}
+TRANSIENT_CODES = {"SERVER_CREATION_FAILED", "SERVER_ACTION_FAILED"}
+# Паузы нелинейные: провайдеру нужно 10–40 с, чтобы освободить слот/пул IP.
+RETRY_PAUSES = (5.0, 15.0, 30.0)
+
 # Токен кабинета живёт 50 минут; логин ставит cookie и стоит ~0.4 с, поэтому
 # кэшируем его на процесс, а не логинимся в каждом шаге пайпа.
 _TOKENS: dict[str, tuple[str, float]] = {}
@@ -154,12 +164,20 @@ class HostesProvider(HostProvider):
         _TOKENS[key] = (token, time.time() + 50 * 60)
         return token
 
-    async def cabinet(self, path: str, method: str = "GET", **kwargs) -> dict:
-        """Запрос во внутренний API кабинета; при 401 — повторный логин."""
+    async def cabinet(self, path: str, method: str = "GET", retries: int | None = None,
+                      **kwargs) -> dict:
+        """Запрос во внутренний API кабинета; при 401 — повторный логин.
+
+        `retries` — сколько раз повторять транзиентные 5xx (502/503/504). Для
+        `POST /services/vps/create` повторы выключены: заказ не идемпотентен, и
+        его повтор оформляется отдельно (`create_server`), с проверкой, не
+        создалась ли машина на самом деле.
+        """
         if not self.cabinet_ready:
             raise ProviderError(
                 "Hostes: для почасовых машин заполните hostes_account_email и "
                 "hostes_account_password (вход в кабинет my.hostes.io)")
+        attempts = len(RETRY_PAUSES) if retries is None else max(0, retries)
         async with self.client(self.cabinet_base) as client:
             client.headers["Origin"] = "https://my.hostes.io"
             token = await self._cabinet_token(client)
@@ -169,6 +187,11 @@ class HostesProvider(HostProvider):
                 _TOKENS.pop(self.account_email.lower(), None)
                 token = await self._cabinet_token(client)
                 client.headers["Authorization"] = f"Bearer {token}"
+                resp = await client.request(method, path, **kwargs)
+            for attempt in range(attempts):
+                if resp.status_code not in TRANSIENT_STATUS:
+                    break
+                await asyncio.sleep(RETRY_PAUSES[attempt])
                 resp = await client.request(method, path, **kwargs)
         if resp.status_code >= 400:
             code, message = self._error_text(resp)
@@ -478,16 +501,30 @@ class HostesProvider(HostProvider):
         нашёлся (машина заказана через Public API), идём старым путём.
         """
         if self.cabinet_ready:
-            try:
-                data = await self.cabinet(f"/services/vps/{server_id}",
-                                          method="DELETE",
-                                          json={"password": self.account_password})
-                return {"status": 200, "cabinet": True, "body": data}
-            except ProviderError as exc:
-                if "HTTP 404" in str(exc):
-                    return {"status": 404, "cabinet": True, "already": True}
-                if not self.configured:
-                    raise
+            # Машину в статусе `pending` кабинет удалять отказывается (502
+            # SERVER_ACTION_FAILED): ОС ещё ставится. Ждём `active`, иначе пайп
+            # «удалил и заказал» получает отказ на ровном месте.
+            await self._wait_install(server_id)
+            last: ProviderError | None = None
+            for attempt in range(len(RETRY_PAUSES) + 1):
+                if attempt:
+                    await asyncio.sleep(RETRY_PAUSES[attempt - 1])
+                try:
+                    data = await self.cabinet(f"/services/vps/{server_id}",
+                                              method="DELETE",
+                                              json={"password": self.account_password},
+                                              retries=0)
+                    return {"status": 200, "cabinet": True, "body": data}
+                except ProviderError as exc:
+                    text = str(exc)
+                    if "HTTP 404" in text:
+                        return {"status": 404, "cabinet": True, "already": True}
+                    last = exc
+                    if not any(code in text for code in TRANSIENT_CODES) \
+                            and "HTTP 50" not in text:
+                        break
+            if last is not None and not self.configured:
+                raise last
         if not self.public_ready:
             raise ProviderError("Hostes: не задан API-ключ")
         async with self.client(self._base(), self._headers()) as client:
@@ -497,6 +534,23 @@ class HostesProvider(HostProvider):
             raise ProviderError(f"Hostes: удаление → HTTP {resp.status_code} "
                                 f"({code or message})")
         return {"status": resp.status_code, "body": resp.text[:300]}
+
+    async def _wait_install(self, server_id: str, timeout: float = 600.0) -> None:
+        """Дождаться статуса `active`: `pending`-машину удалить нельзя."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                rows = await self.cabinet_services()
+            except ProviderError:
+                await asyncio.sleep(10)
+                continue
+            row = next((item for item in rows
+                        if str(item.get("id")) == str(server_id)), None)
+            if row is None:
+                return
+            if str(row.get("status") or "").lower() in {"active", "running", "started"}:
+                return
+            await asyncio.sleep(10)
 
     async def wait_gone(self, server_id: str, timeout: float = 900.0) -> bool:
         """Дождаться, пока машина исчезнет из аккаунта (список читаем из кабинета)."""
@@ -732,7 +786,7 @@ class HostesProvider(HostProvider):
                 "Hostes: не заданы ресурсы новой машины — заполните "
                 "hostes_hourly_cpu/ram/disk (конструктор 1/1/10 = $0.06/час)")
 
-        data = await self.cabinet("/services/vps/create", method="POST", json=body)
+        data = await self._order_hourly(body)
         rows = data.get("servers") if isinstance(data.get("servers"), list) else [data]
         first = rows[0] if rows and isinstance(rows[0], dict) else {}
         order = {
@@ -744,6 +798,62 @@ class HostesProvider(HostProvider):
         }
         self._last_order = order
         return {"status": 200, "order": body, "service": order}
+
+    async def _order_hourly(self, body: dict) -> dict:
+        """POST /services/vps/create с повторами на транзиентные 5xx.
+
+        Кабинет отвечает `503 SERVER_CREATION_FAILED` («Провайдер временно
+        недоступен. Попробуйте позже»), когда его пул занят — чаще всего сразу
+        после удаления предыдущей машины. Заказ не идемпотентен, поэтому перед
+        каждым повтором проверяем список сервисов: если машина с нашим именем
+        уже появилась, повторять не нужно (иначе спишутся дважды).
+        """
+        known = {str(row.get("id")) for row in await self.cabinet_services()
+                 if row.get("id")}
+        name = str(body.get("name") or "")
+        last_error: Exception | None = None
+        for attempt in range(len(RETRY_PAUSES) + 1):
+            if attempt:
+                await asyncio.sleep(RETRY_PAUSES[attempt - 1])
+            try:
+                return await self.cabinet("/services/vps/create", method="POST",
+                                          json=body, retries=0)
+            except ProviderError as exc:
+                text = str(exc)
+                if not any(code in text for code in TRANSIENT_CODES) \
+                        and "HTTP 50" not in text:
+                    raise
+                last_error = exc
+                twin = await self._order_by_name(known, name)
+                if twin:
+                    # Машина всё-таки создалась: отдаём её, но без root-пароля —
+                    # его придётся взять в ЛК (пайп скажет об этом прямо).
+                    return {"servers": [{"serviceId": twin["id"], "ip": twin["ip"],
+                                         "status": twin["status"]}],
+                            "serviceId": twin["id"], "ip": twin["ip"],
+                            "status": twin["status"], "recovered": True}
+        raise ProviderError(
+            f"Hostes: заказ не прошёл после {len(RETRY_PAUSES) + 1} попыток — "
+            f"{last_error}. Машина в кабинете не появилась, статус панели не "
+            "изменился: замените IP ещё раз позже")
+
+    async def _order_by_name(self, known: set[str], name: str) -> dict:
+        """Найти машину, которую кабинет мог создать, но ответил ошибкой."""
+        if not name:
+            return {}
+        try:
+            rows = await self.cabinet_services()
+        except ProviderError:
+            return {}
+        for row in rows:
+            if str(row.get("id")) in known:
+                continue
+            if str(row.get("name") or "") != name:
+                continue
+            ips = self._cabinet_ips(row)
+            return {"id": str(row.get("id")), "ip": ips[0] if ips else "",
+                    "status": str(row.get("status") or "")}
+        return {}
 
     async def wait_new_server(self, known_ids: set[str], timeout: float = 1200.0,
                               on_tick=None) -> dict:
