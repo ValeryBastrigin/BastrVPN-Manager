@@ -36,6 +36,31 @@ def init_db() -> None:
     from . import models  # noqa: F401  (регистрация таблиц)
 
     SQLModel.metadata.create_all(engine)
+    _add_missing_columns()
+
+
+# Колонки, добавленные после первых релизов. `create_all` не меняет уже
+# существующие таблицы, поэтому на проде нужен явный ALTER — иначе новый код
+# читает поле, которого в базе нет.
+_LATE_COLUMNS = {
+    "proberesult": {"ip": "VARCHAR DEFAULT ''"},
+}
+
+
+def _add_missing_columns() -> None:
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    for table, columns in _LATE_COLUMNS.items():
+        if table not in tables:
+            continue
+        existing = {column["name"] for column in inspector.get_columns(table)}
+        for name, ddl in columns.items():
+            if name in existing:
+                continue
+            with engine.begin() as connection:
+                connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
 
 
 def get_session() -> Iterator[Session]:

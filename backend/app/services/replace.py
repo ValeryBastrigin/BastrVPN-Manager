@@ -24,11 +24,12 @@ from sqlmodel import Session, select
 
 from ..config import config
 from ..db import engine
-from ..models import ServerNode
+from ..models import RotationLog, ServerNode
 from . import checks, dns, settings_store
 from . import notifications
-from . import rotation
+from . import rotation, rotation_policy
 from .logbus import bus
+from .node_names import name_for_ip
 from .providers.base import ProviderError
 from .providers.registry import get_provider
 from .subparser import parse_subscription
@@ -68,6 +69,20 @@ class ReplaceJob:
     # Снимок «почему меняем»: провалы подряд, контуры РФ, вердикт детекции.
     # Заполняется в run() и уходит в уведомление вместе с шагами пайпа.
     reason: dict = field(default_factory=dict)
+    # Машинно-читаемое состояние пайпа. Нужно, чтобы после рестарта панели
+    # (обновление, падение, OOM) задачу можно было не «хоронить», а продолжить:
+    # по этим полям видно, успели ли удалить машину и что заказали взамен.
+    provider: str = ""
+    server_id: str = ""
+    # Запись в журнале «Ротации» (RotationLog): по ней работает cooldown
+    # авторежима, и она видна оператору. Раньше её вёл только старый путь
+    # `rotation.execute`, а пайпы (кнопка и авто) в журнал не попадали.
+    log_id: int = 0
+    phase: str = ""  # "" | resolved | deleted | ordered | deployed | done
+    attempts: int = 0
+    # «Снять» нажимается, пока пайп жив: флаг проверяется перед необратимыми
+    # шагами (удаление машины, заказ), чтобы отмена не превращалась в «скрыть».
+    cancelled: bool = False
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
 
@@ -77,9 +92,56 @@ class ReplaceJob:
             "dry_run": self.dry_run, "status": self.status, "step": self.step,
             "steps": self.steps, "old_ip": self.old_ip, "new_ip": self.new_ip,
             "domain": self.domain, "message": self.message,
-            "reason": self.reason,
+            "reason": self.reason, "provider": self.provider,
+            "server_id": self.server_id, "phase": self.phase,
+            "attempts": self.attempts, "cancelled": self.cancelled,
             "started_at": self.started_at, "finished_at": self.finished_at,
         }
+
+
+def _is_manual(job: "ReplaceJob") -> bool:
+    """Замена запущена человеком, а не авторежимом.
+
+    Кнопка «Заменить» передаёт `reason={"source": "manual"}`, авто-ротация —
+    `{"source": "auto"}`. Признак нужен для заголовков в ленте и для того,
+    чтобы отличить ручное решение оператора от решения движка.
+    """
+    return str(job.reason.get("source") or "manual") == "manual"
+
+
+def _check_cancel(job: ReplaceJob) -> None:
+    if job.cancelled:
+        raise ProviderError("отменено оператором — дальше не иду")
+
+
+def cancel(job_id: str) -> ReplaceJob | None:
+    """Попросить пайп остановиться на ближайшей безопасной точке.
+
+    Мгновенно прервать нельзя: между «удалить машину» и «заказать новую» нет
+    безопасной паузы — если остановиться там, нода останется без машины.
+    Поэтому флаг проверяется до удаления и до заказа, а не в середине.
+    """
+    job = JOBS.get(job_id)
+    if job is None:
+        return None
+    if job.status in {"pending", "running"}:
+        job.cancelled = True
+        job.message = "отмена запрошена оператором"
+        log(job, "отмена: остановлюсь перед следующим необратимым шагом")
+        save_jobs()
+    return job
+
+
+def dismiss(job_id: str) -> bool:
+    """Убрать завершённую задачу из журнала — и с экрана, и с диска."""
+    job = JOBS.get(job_id)
+    if job is None:
+        return False
+    if job.status in {"pending", "running"}:
+        raise ProviderError("замена ещё идёт — сначала отмените её")
+    JOBS.pop(job_id, None)
+    save_jobs()
+    return True
 
 
 def save_jobs() -> None:
@@ -104,10 +166,16 @@ def save_jobs() -> None:
 
 
 def load_jobs() -> None:
-    """Поднять журнал с диска. Незавершённые задачи помечаем «прервано».
+    """Поднять журнал с диска, не теряя начатые замены.
 
-    Без этого после рестарта панели UI получал 404 «Задача не найдена» и
-    продолжал ждать замену, которая уже никем не выполняется.
+    Рестарт панели (обновление, падение, OOM) убивает корутину пайпа. Раньше
+    такая задача помечалась «прервано» и на этом всё заканчивалось: машина уже
+    удалена, новая заказана, а нода на ней так и не развёрнута — сервис лежал
+    до ручного вмешательства.
+
+    Теперь задача помечается `interrupted` и попадает в очередь восстановления:
+    `resume_interrupted()` сверяет факты (домен → IP → машина → нода → туннель)
+    и продолжает пайп с того места, где он реально остановился.
     """
     if not JOBS_FILE.exists():
         return
@@ -132,22 +200,55 @@ def load_jobs() -> None:
             new_ip=str(item.get("new_ip") or ""),
             domain=str(item.get("domain") or ""),
             message=str(item.get("message") or ""),
+            reason=item.get("reason") if isinstance(item.get("reason"), dict) else {},
+            provider=str(item.get("provider") or ""),
+            server_id=str(item.get("server_id") or ""),
+            phase=str(item.get("phase") or ""),
+            attempts=int(item.get("attempts") or 0),
+            cancelled=bool(item.get("cancelled")),
             started_at=float(item.get("started_at") or time.time()),
             finished_at=item.get("finished_at"),
         )
         if job.status in {"pending", "running"}:
-            job.status = "error"
-            job.step = "прервано"
-            job.finished_at = time.time()
+            interrupted_now = True
+        else:
+            # Задачи, которые старый код уже успел «похоронить» строкой
+            # «панель перезапускалась…», тоже поднимаем: машина могла быть уже
+            # заказана, а нода так и не установлена.
+            interrupted_now = (job.status == "error"
+                               and "панель перезапускалась" in (job.message or ""))
+        if interrupted_now:
+            if not job.phase and job.new_ip and job.new_ip != job.old_ip:
+                # Адрес уже сменился — значит машину пересоздали до рестарта.
+                job.phase = "ordered"
+            job.status = "interrupted"
+            job.step = "возобновление"
+            job.finished_at = None
             job.message = (
-                "панель перезапускалась во время замены — задача прервана. "
-                "Проверьте в провайдере, сменился ли IP, и при необходимости "
-                "повторите замену."
+                "панель перезапустилась во время замены — задача продолжится "
+                "автоматически: панель сверит домен, машину у провайдера и ноду "
+                "в Marzban и доведёт пайп до конца"
             )
-            job.steps = [*job.steps, {"name": "прервано", "status": "error",
+            job.steps = [*job.steps, {"name": "возобновление", "status": "warn",
                                       "detail": job.message,
                                       "at": time.strftime("%H:%M:%S")}]
         JOBS[job.id] = job
+
+    # Мусор прошлых версий: если по этому адресу позже была успешная замена,
+    # прерванную задачу не показываем в UI и не возобновляем — иначе карточка
+    # «прервано» висит вечно, хотя нода уже работает на новом адресе.
+    latest_done: dict[str, float] = {}
+    for job in JOBS.values():
+        if job.status == "done":
+            latest_done[job.address] = max(latest_done.get(job.address, 0.0),
+                                           job.started_at)
+    stale = [job.id for job in JOBS.values()
+             if job.status == "interrupted"
+             and latest_done.get(job.address, 0.0) > job.started_at]
+    for job_id in stale:
+        JOBS.pop(job_id, None)
+    if stale:
+        save_jobs()
 
 
 def log(job: ReplaceJob, text: str) -> None:
@@ -188,7 +289,9 @@ async def resolve_address(address: str) -> tuple[str, str]:
 
 
 async def _node_for(db: Session, settings: dict, ip: str) -> ServerNode | None:
-    node = db.exec(select(ServerNode).where(ServerNode.ip == ip)).first()
+    # Выбор живой записи общий с движком ротации: на одном IP бывает фантом
+    # без хостера, и `first()` возвращал именно его.
+    node = rotation._node_for_ip(db, ip)  # noqa: SLF001
     if node and node.provider and node.provider_server_id:
         return node
     return await rotation.resolve_node_by_ip(db, settings, ip) or node
@@ -237,6 +340,8 @@ async def verify_tunnel(settings: dict, new_ip: str, old_ip: str, domain: str,
 async def _pipeline(job: ReplaceJob, db: Session, settings: dict) -> None:
     old_ip, domain = await resolve_address(job.address)
     job.old_ip = old_ip
+    job.phase = job.phase or "resolved"
+    save_jobs()
     mark(job, "адрес", "ok",
          f"{job.address} → {old_ip}" + (f", домен {domain}" if domain else ""))
 
@@ -247,6 +352,11 @@ async def _pipeline(job: ReplaceJob, db: Session, settings: dict) -> None:
             "проверьте API-ключи («Настройки → Хостинги») или привяжите ноду "
             "в «Автоноде»"
         )
+    # Привязка нужна восстановлению: после рестарта панели задача ищет машину
+    # по провайдеру и id, а не по домену (он уже может смотреть на мёртвый IP).
+    job.provider = node.provider
+    job.server_id = str(node.provider_server_id)
+    save_jobs()
     mark(job, "нода", "ok",
          f"{node.name or old_ip} · {node.provider} #{node.provider_server_id}")
 
@@ -319,13 +429,31 @@ async def _pipeline(job: ReplaceJob, db: Session, settings: dict) -> None:
         return
 
     if recreate:
+        # Журнал «Ротации» для пересоздания: его читает cooldown авторежима
+        # (`rotation._guard`) и страница «Ротации». У change_ip запись ведёт
+        # сам `rotation.execute` — дублировать её здесь нельзя, иначе на одну
+        # замену появлялись бы две строки.
+        if not job.dry_run:
+            try:
+                job.log_id = rotation._start_log(
+                    db, node.provider, str(node.provider_server_id),
+                    "recreate", old_ip).id
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("журнал ротации не открыт: %s", exc)
         # Провайдер не меняет адрес существующей машине: «замена» = пересоздание
         # (удалить → заказать новую), об этом же говорит план в панели.
         job.strategy = "recreate"
         new_ip = await _recreate(job, db, settings, node, old_ip, provider)
     else:
+        _check_cancel(job)
+        # `manual=True` — не «нажал человек», а «страховки уже проверены
+        # вызывающей стороной»: авто-ротация проверяет cooldown до старта пайпа
+        # (`rotation._handle_blocks`), ручная кнопка им не ограничена. Внутри
+        # `execute` проверка была бы второй и блокировала бы пайп его же
+        # записью в журнале.
         result = await rotation.execute(node.provider, node.provider_server_id,
-                                        db, settings, job.strategy, notify=False)
+                                        db, settings, job.strategy, notify=False,
+                                        manual=True)
         new_ip = str(result.get("new_ip") or "")
         job.new_ip = new_ip
         if not new_ip or new_ip == old_ip:
@@ -335,6 +463,14 @@ async def _pipeline(job: ReplaceJob, db: Session, settings: dict) -> None:
             )
         mark(job, "смена IP", "ok", f"{old_ip} → {new_ip}")
         details = result.get("details") or {}
+        if details.get("guest_applied"):
+            mark(job, "ОС машины", "ok",
+                 f"адрес {new_ip} прописан на интерфейсе и сохранён в systemd — "
+                 "переживёт перезагрузку")
+        elif details.get("api_only"):
+            mark(job, "ОС машины", "ok",
+                 f"адрес {new_ip} подхвачен машиной без входа по SSH — "
+                 "смена сделана по API провайдера")
         if len(details.get("ips") or []) > 1:
             # Hostes не переносит адрес, а покупает второй: старый остаётся жить.
             mark(job, "старый IP", "warn",
@@ -349,6 +485,9 @@ async def _pipeline(job: ReplaceJob, db: Session, settings: dict) -> None:
                  f"списано {details['charged']} {details.get('currency') or ''}".strip())
         # БД должна знать новый адрес: следующая замена ищет ноду по её текущему IP.
         if node.ip != new_ip:
+            # Автоимя `node-<старый IP>` переводим на новый адрес: иначе в
+            # панели и в подписи ноды остаётся IP, которого у машины уже нет.
+            node.name = name_for_ip(node.name, old_ip, new_ip) or node.name
             node.ip = new_ip
             db.add(node)
             db.commit()
@@ -495,6 +634,9 @@ async def _recreate(job: ReplaceJob, db: Session, settings: dict, node: ServerNo
     # параллельные замены дали бы 6 и отказ), у Hostes кабинет занят
     # провижинингом. Остальные шаги (DNS, Marzban, деплой ноды) идут параллельно.
     async with _order_lock(provider.key):
+        # Отмена имеет смысл только до удаления: после него нода останется без
+        # машины, поэтому пайп обязан довести заказ до конца.
+        _check_cancel(job)
         known = {item.id for item in await provider.list_servers()}
 
         await provider.delete_server(node.provider_server_id)
@@ -504,6 +646,10 @@ async def _recreate(job: ReplaceJob, db: Session, settings: dict, node: ServerNo
                 "заказ новой машины может упереться в лимит, поэтому пайп остановлен. "
                 f"Проверьте сервис в ЛК {label}"
             )
+        # Точка невозврата: машины больше нет. Фиксируем на диске, чтобы после
+        # рестарта панели задача знала, что старый адрес уже отпущен.
+        job.phase = "deleted"
+        save_jobs()
         mark(job, "удаление машины", "ok",
              f"#{node.provider_server_id} удалён — старый адрес {old_ip} отпущен")
 
@@ -520,11 +666,22 @@ async def _recreate(job: ReplaceJob, db: Session, settings: dict, node: ServerNo
          f"сервер #{fresh['id']} ({fresh['name']}) создан")
     new_ip = str(fresh["ip"])
     job.new_ip = new_ip
+    job.server_id = str(fresh["id"])
+    job.phase = "ordered"
+    save_jobs()
     mark(job, "новый адрес", "ok", f"{old_ip} → {new_ip}")
 
-    deployed = await _deploy_node(job, settings, node, fresh, new_ip)
+    # Имя ноды — по актуальному адресу: хостеру имя уходило до заказа (нового
+    # IP ещё не было), поэтому машина называлась по прежнему. В панели, в
+    # уведомлениях и в Marzban держим имя текущего IP: иначе кажется, что
+    # машины с таким адресом в аккаунте нет.
+    new_name = name_for_ip(node.name, old_ip, new_ip) or node.name
+    deployed = await _deploy_node(job, settings, node, fresh, new_ip, new_name)
+    job.phase = "deployed"
+    save_jobs()
     old_node_id = node.marzban_node_id
     node.ip = new_ip
+    node.name = new_name
     # ID сервиса тоже новый: следующая замена ищет машину по нему, и со старым
     # значением она упала бы на «сервис не найден».
     node.provider_server_id = str(fresh["id"])
@@ -549,7 +706,7 @@ async def _recreate(job: ReplaceJob, db: Session, settings: dict, node: ServerNo
 
 
 async def _deploy_node(job: ReplaceJob, settings: dict, node: ServerNode,
-                       fresh: dict, new_ip: str) -> dict:
+                       fresh: dict, new_ip: str, name: str = "") -> dict:
     """Развернуть ноду на новой машине: SSH → marzban-node → нода в Marzban."""
     from .deploy import JOBS, DeployJob, run_deploy, setup_node_command
     from .logbus import bus as log_bus
@@ -567,7 +724,8 @@ async def _deploy_node(job: ReplaceJob, settings: dict, node: ServerNode,
         port=22,
         username="root",
         password=password,
-        name=(node.name or fresh.get("name") or f"node-{new_ip}")[:40],
+        # Имя ноды в Marzban: актуальный адрес, а не прежний IP машины.
+        name=(name or node.name or fresh.get("name") or f"node-{new_ip}")[:40],
         location=str(node.location or ""),
         # Ставим ноду скриптом setup-node.sh: firewall (INPUT DROP, блок SMTP,
         # BitTorrent и приватных сетей) применяется до Docker и marzban-node,
@@ -616,6 +774,11 @@ def start(address: str, strategy: str = "change_ip",
     job = ReplaceJob(id=uuid4().hex, address=(address or "").strip(),
                      strategy=strategy or "change_ip", dry_run=bool(dry_run),
                      reason=dict(reason or {}))
+    # Вторая замена того же адреса одновременно — это два заказа и потеря
+    # машины: пайп идёт 10–20 минут, а авторежим и кнопка могут совпасть.
+    existing = running(job.address)
+    if existing is not None:
+        return existing
     JOBS[job.id] = job
     save_jobs()
     asyncio.create_task(run(job))
@@ -636,6 +799,308 @@ def running_count() -> int:
     return sum(1 for job in JOBS.values() if job.status in ("pending", "running"))
 
 
+def interrupted() -> list[ReplaceJob]:
+    """Задачи, оборванные рестартом панели и ждущие восстановления."""
+    return [job for job in JOBS.values() if job.status == "interrupted"]
+
+
+async def _port_open(host: str, port: int = 62050, timeout: float = 5.0) -> bool:
+    """Слушает ли нода свой порт — проверка без подписки (её может не быть)."""
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=timeout)
+    except (OSError, asyncio.TimeoutError):
+        return False
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except (OSError, asyncio.TimeoutError):
+        pass
+    return True
+
+
+def _deep_password(payload: object, depth: int = 0) -> str:
+    """root-пароль из карточки сервиса: у провайдеров он лежит в разных полях."""
+    if depth > 4:
+        return ""
+    if isinstance(payload, dict):
+        for key in ("rootPassword", "password", "root_pass", "rootPasswordPlain"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        for value in payload.values():
+            found = _deep_password(value, depth + 1)
+            if found:
+                return found
+    elif isinstance(payload, list):
+        for item in payload:
+            found = _deep_password(item, depth + 1)
+            if found:
+                return found
+    return ""
+
+
+async def _root_password(provider, server_id: str) -> str:
+    """Пароль root из API провайдера: без него ноду после рестарта не поднять."""
+    details = getattr(provider, "server_details", None)
+    if not callable(details) or not server_id:
+        return ""
+    try:
+        data = await details(server_id)
+    except ProviderError:
+        return ""
+    return _deep_password(data)
+
+async def _find_machine(settings: dict, job: ReplaceJob,
+                        ips: list[str]) -> tuple[object | None, str, str]:
+    """Найти машину задачи у провайдера по новому или старому адресу.
+
+    Порядок важен: после пересоздания старый IP уже отпущен и может принадлежать
+    чужой машине, поэтому сначала смотрим адрес, который пайп успел записать.
+    """
+    keys: list[str] = []
+    if job.provider:
+        keys.append(job.provider)
+    keys += [key for key in ("hostes", "timeweb", "aeza") if key not in keys]
+
+    # Сначала по id из журнала: провайдер может выдать адрес, отличный от того,
+    # что пришёл в ответе заказа (в инциденте de1 в задаче был .203, а машина
+    # поднялась на .204) — поиск только по IP такую машину не находит.
+    if job.server_id:
+        for key in keys:
+            provider = get_provider(key, settings)
+            if not provider.configured:
+                continue
+            try:
+                servers = await provider.list_servers()
+            except ProviderError:
+                continue
+            for item in servers:
+                if str(item.id) == job.server_id and item.ip:
+                    return provider, str(item.ip), str(item.id)
+
+    # Затем по имени из домена: если адрес в журнале устарел и id не сохранился,
+    # живая машина всё равно узнаётся по имени («de1.bastrvpn.site» → «DE1»).
+    label = (job.address or "").split(".")[0].strip().lower()
+    if label:
+        for key in keys:
+            provider = get_provider(key, settings)
+            if not provider.configured:
+                continue
+            try:
+                servers = await provider.list_servers()
+            except ProviderError:
+                continue
+            hits = [item for item in servers
+                    if (item.name or "").strip().lower() == label and item.ip]
+            if len(hits) == 1:
+                return provider, str(hits[0].ip), str(hits[0].id)
+
+    for ip in [value for value in ips if value]:
+        for key in keys:
+            provider = get_provider(key, settings)
+            if not provider.configured:
+                continue
+            try:
+                found = await provider.find_server_by_ip(ip)
+            except ProviderError:
+                continue
+            if found is not None:
+                return provider, str(found.ip or ip), str(found.id)
+    return None, "", ""
+
+
+async def _recover(job: ReplaceJob, db: Session, settings: dict) -> None:
+    """Довести прерванную замену до конца по фактическому состоянию.
+
+    Ничего не заказывает вслепую: сначала смотрит, что реально есть — машина у
+    провайдера, DNS, нода в Marzban, открытый порт ноды. Заказ новой машины
+    остаётся только для случая, когда старую ещё не удаляли.
+    """
+    old_ip, domain = await resolve_address(job.address)
+    job.old_ip = job.old_ip or old_ip
+    if domain:
+        job.domain = job.domain or domain
+    mark(job, "сверка", "ok",
+         f"{job.address} → {old_ip} · шаг пайпа: {job.phase or 'начало'}")
+
+    ips = ([job.new_ip] if job.new_ip else []) + [old_ip]
+    provider, machine_ip, machine_id = await _find_machine(settings, job, ips)
+    if provider is None or not machine_ip:
+        if job.phase in {"", "resolved"}:
+            mark(job, "сверка", "warn",
+                 "машина на месте по старому адресу — повторяю замену целиком")
+            job.phase = ""
+            await _pipeline(job, db, settings)
+            job.status = "done"
+            job.phase = "done"
+            return
+        raise ProviderError(
+            f"{job.address}: панель перезапустилась уже после удаления машины "
+            f"(шаг «{job.phase}»), а новой машины у провайдера нет. Домен "
+            f"по-прежнему смотрит на мёртвый {old_ip}. Нужна свободная машина: "
+            "пополните баланс или освободите лимит сервисов и запустите замену "
+            "вручную — автоматически заказывать «вслепую» панель не будет."
+        )
+
+    job.provider = getattr(provider, "key", job.provider)
+    job.server_id = machine_id
+    job.new_ip = machine_ip
+    save_jobs()
+    mark(job, "машина", "ok",
+         f"{getattr(provider, 'label', job.provider)} #{machine_id} · {machine_ip}")
+
+    node = await _node_for(db, settings, machine_ip)
+    if node is None:
+        node = db.exec(select(ServerNode).where(
+            ServerNode.provider == job.provider,
+            ServerNode.provider_server_id == machine_id)).first()
+    if node is None:
+        node = ServerNode(name=f"node-{machine_ip}", ip=machine_ip,
+                          provider=job.provider, provider_server_id=machine_id,
+                          status="deploying")
+        mark(job, "нода", "warn",
+             f"записи не было — заведена по машине {machine_ip}")
+    else:
+        node.name = name_for_ip(node.name, job.old_ip or old_ip, machine_ip) or node.name
+        node.ip = machine_ip
+        node.provider = job.provider
+        node.provider_server_id = machine_id
+        mark(job, "нода", "ok", f"#{node.id} {node.name or machine_ip}")
+    db.add(node)
+    db.commit()
+    db.refresh(node)
+
+    client = dns.dns_client(settings)
+    if job.domain and client.configured:
+        try:
+            await client.upsert(job.domain, machine_ip)
+            mark(job, "DNS", "ok", f"{job.domain} → {machine_ip}")
+        except dns.DnsError as exc:
+            mark(job, "DNS", "warn", str(exc))
+
+    if node.marzban_node_id:
+        try:
+            await _marzban(settings).update_node(node.marzban_node_id,
+                                                 address=machine_ip)
+            mark(job, "Marzban", "ok",
+                 f"нода #{node.marzban_node_id} → {machine_ip}")
+        except Exception as exc:  # noqa: BLE001
+            mark(job, "Marzban", "warn", f"адрес ноды не обновлён: {exc}")
+    else:
+        try:
+            linked = await rotation.link_marzban_node(db, settings, node)
+        except Exception as exc:  # noqa: BLE001
+            linked = None
+            mark(job, "Marzban", "warn", f"не удалось сопоставить ноду: {exc}")
+        if linked:
+            mark(job, "Marzban", "ok",
+                 f"нода сопоставлена: #{linked['marzban_node_id']}")
+
+    alive, detail = False, "проверить нечем"
+    if (settings.get("sub_link") or "").strip():
+        alive, detail = await verify_tunnel(settings, machine_ip,
+                                            job.old_ip or old_ip, job.domain)
+    if not alive and await _port_open(machine_ip):
+        alive, detail = True, f"{machine_ip}:62050 отвечает — нода работает"
+    if alive:
+        mark(job, "проверка туннеля", "ok", detail)
+        node.status = "connected"
+        db.add(node)
+        db.commit()
+        job.message = f"восстановлено после рестарта панели: {detail}"
+        job.status = "done"
+        job.phase = "done"
+        return
+
+    mark(job, "проверка туннеля", "warn", detail)
+    password = await _root_password(provider, machine_id)
+    if not password:
+        raise ProviderError(
+            f"{getattr(provider, 'label', job.provider)} #{machine_id}: машина "
+            f"жива ({machine_ip}), но нода не отвечает, а root-пароль в API "
+            "провайдера недоступен. Разверните ноду вручную: «Автонода» → "
+            f"{machine_ip}"
+        )
+    await _deploy_node(job, settings, node, {
+        "id": machine_id, "name": node.name or "", "ip": machine_ip,
+        "password": password,
+    }, machine_ip, node.name or "")
+    node.ip = machine_ip
+    node.provider = job.provider
+    node.provider_server_id = machine_id
+    node.status = "connected"
+    db.add(node)
+    db.commit()
+    job.message = "нода развёрнута заново после рестарта панели"
+    mark(job, "итог", "ok", job.message)
+    job.status = "done"
+    job.phase = "done"
+
+
+async def resume(job: ReplaceJob) -> None:
+    """Продолжить прерванную задачу (вызывается при старте панели)."""
+    job.status = "running"
+    job.attempts += 1
+    save_jobs()
+    log(job, f"возобновление после рестарта панели (попытка {job.attempts})")
+    try:
+        with Session(engine) as db:
+            settings = settings_store.get_all(db)
+            await _recover(job, db, settings)
+    except (ProviderError, dns.DnsError) as exc:
+        job.status = "error"
+        job.message = str(exc)
+        mark(job, "остановлено", "error", str(exc)[:300])
+    except Exception as exc:  # noqa: BLE001
+        job.status = "error"
+        job.message = f"{type(exc).__name__}: {exc}"
+        mark(job, "остановлено", "error", job.message[:300])
+    finally:
+        job.finished_at = time.time()
+        save_jobs()
+        bus.publish(job.id, "__done__")
+        _close_rotation_log(job)
+        _notify_finished(job)
+
+
+async def resume_interrupted() -> int:
+    """Поднять все задачи, оборванные рестартом (по одной, без гонки за заказ)."""
+    pending = sorted(interrupted(), key=lambda job: job.started_at)
+    done = 0
+    for job in pending:
+        if job.dry_run:
+            job.status = "done"
+            job.phase = "done"
+            job.message = "пробный прогон прерван рестартом — повтор не нужен"
+            save_jobs()
+            continue
+        try:
+            await resume(job)
+            done += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("возобновление %s упало: %s", job.address, exc)
+        await asyncio.sleep(2)
+    if done:
+        logger.info("replace: возобновлено задач после рестарта — %s", done)
+    return done
+
+
+async def drain(timeout: float = 240.0) -> int:
+    """Дать активным заменам завершиться перед остановкой панели.
+
+    Вызывается из shutdown-хука: деплой и перезапуск контейнера больше не рвут
+    пайп на середине. Возвращает число задач, которые не успели.
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        active = running_count()
+        if not active:
+            return 0
+        await asyncio.sleep(2)
+    return running_count()
+
+
 def _order_lock(provider_key: str) -> asyncio.Lock:
     """Лок на заказ у провайдера: удаление и покупка — по одной за раз.
 
@@ -651,6 +1116,23 @@ def _order_lock(provider_key: str) -> asyncio.Lock:
     return lock
 
 
+def _reason_text(reason: dict) -> str:
+    """Текст причины для шага и ленты — без права уронить пайп.
+
+    Снимок «почему меняем» приходит из двух источников: диагностика панели
+    (словари) и авторежим (`rotation._handle_blocks` кладёт `canary` строкой).
+    Любая ошибка форматирования не должна отменять замену: раньше AttributeError
+    здесь останавливал пайп до удаления машины (прод 10.12, de3/nl1).
+    """
+    if not isinstance(reason, dict):
+        return ""
+    try:
+        return notifications.reason_summary(reason)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("причина замены не собрана: %s", exc)
+        return ""
+
+
 def _notify_finished(job: ReplaceJob) -> None:
     """Событие в ленту «Уведомления»: что было, почему и чем закончилось.
 
@@ -660,7 +1142,8 @@ def _notify_finished(job: ReplaceJob) -> None:
     if job.dry_run:
         return
     duration = int((job.finished_at or time.time()) - job.started_at)
-    reason_text = notifications.reason_summary(job.reason)
+    reason_text = _reason_text(job.reason)
+    auto = not _is_manual(job)
     tunnel = next((step for step in reversed(job.steps)
                    if step.get("name") in {"проверка туннеля", "итог"}), None)
     lines: list[str] = []
@@ -675,14 +1158,17 @@ def _notify_finished(job: ReplaceJob) -> None:
         if job.message:
             lines.append(job.message)
         lines.append(f"Заняло {duration} с · {len(job.steps)} шагов")
-        title = f"IP заменён: {job.old_ip or job.address} → {job.new_ip or '—'}"
+        title = (f"Авторотация: {job.old_ip or job.address} → {job.new_ip or '—'}"
+                 if auto else
+                 f"IP заменён: {job.old_ip or job.address} → {job.new_ip or '—'}")
         severity = "warn" if job.message else "ok"
     else:
         lines.append(job.message or "причина не указана")
         if job.new_ip:
             lines.append(f"Адрес уже сменился на {job.new_ip} — проверьте ноду")
         lines.append(f"Остановлено на шаге: {job.step or '—'}")
-        title = f"Замена IP не удалась: {job.address}"
+        title = (f"Авторотация не удалась: {job.address}" if auto
+                 else f"Замена IP не удалась: {job.address}")
         severity = "err"
 
     notifications.record_safe(
@@ -721,11 +1207,13 @@ async def run(job: ReplaceJob) -> None:
             # по одному экрану, без переключения на «IP-чекер».
             if not job.reason:
                 job.reason = notifications.diagnose(db, job.address)
-            summary = notifications.reason_summary(job.reason)
+            summary = _reason_text(job.reason)
             if summary:
                 mark(job, "причина", "warn", summary)
             await _pipeline(job, db, settings)
         job.status = "done"
+        job.phase = "done"
+        save_jobs()
         tail = f"готово: {job.old_ip} → {job.new_ip or '—'}"
         if job.message:
             tail = job.message
@@ -747,4 +1235,57 @@ async def run(job: ReplaceJob) -> None:
         job.finished_at = time.time()
         save_jobs()
         bus.publish(job.id, "__done__")
+        _close_rotation_log(job)
         _notify_finished(job)
+
+
+def _close_rotation_log(job: ReplaceJob) -> None:
+    """Закрыть запись журнала ротаций и записать итог в статистику.
+
+    Cooldown авторежима (`rotation._guard`) смотрит RotationLog, а страница
+    «Статистика» — RotationStat. Пайп общий для кнопки и авторежима, поэтому
+    итог пишется здесь: иначе авто-замены не видны ни в истории ротаций, ни в
+    статистике, а cooldown по ним не срабатывает.
+    """
+    if job.dry_run:
+        return
+    ok = job.status == "done"
+    if job.log_id:
+        try:
+            with Session(engine) as db:
+                entry = db.get(RotationLog, job.log_id)
+                if entry is not None:
+                    entry.status = "done" if ok else "error"
+                    entry.new_ip = job.new_ip or ""
+                    entry.message = (job.message or "")[:2000]
+                    db.add(entry)
+                    db.commit()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("журнал ротации #%s не закрыт: %s", job.log_id, exc)
+
+    source = str(job.reason.get("source") or "manual")
+    trigger = str(job.reason.get("trigger") or "")
+    if trigger not in {"checker", "rf", "manual"}:
+        trigger = "manual" if source == "manual" else "checker"
+    if ok:
+        reason = "manual" if source == "manual" else (
+            "rf_block" if trigger == "rf" else "checker_fails")
+    else:
+        reason = "error"
+    rotation_policy.record_safe(
+        address=job.address,
+        status="rotated" if ok else "error",
+        reason=reason,
+        trigger=trigger,
+        provider=job.provider,
+        provider_server_id=job.server_id,
+        strategy=job.strategy,
+        detail=(job.message or " ".join(
+            filter(None, [str(job.reason.get("detail") or ""),
+                          job.step])))[:2000],
+        verdict=str(job.reason.get("verdict") or ""),
+        canary=str(job.reason.get("canary") or ""),
+        fails=int(job.reason.get("fails") or 0),
+        rf_fails=int(job.reason.get("rf_fails") or 0),
+        duration_ms=int(((job.finished_at or time.time()) - job.started_at) * 1000),
+    )

@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { api, type ProbeItem, type ReplaceJob, type ReplaceStep, type RotationLimits } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { api, type ProbeAnswer, type ProbeItem, type ReplaceJob, type ReplaceStep, type RotationLimits } from "../api";
 import ReplacePanel from "../components/ReplacePanel";
 
 type Result = {
@@ -66,12 +66,51 @@ const RF_BADGE: Record<string, string> = {
   unknown: "info",
 };
 
+// «2/2» и «5/5» — это разные источники, а не разные регионы: Globalping
+// опрашивает 2 локации (Москва, Санкт-Петербург), check-host — 5 узлов, и он
+// подключается вторым, когда основной источник не набрал кворум.
+type RfWorst = { kind: "tcp" | "http"; answer: ProbeAnswer; share: number };
+
+// Бейдж показывает **худший** из двух замеров, потому что вердикт выставляет
+// именно он. Раньше в бейдж всегда попадал TCP, и нода с «TCP 2/2, TLS 2/5»
+// горела зелёным «2/2» — блокировка TLS была видна только в подсказке.
+function rfWorst(probe: ProbeItem | undefined): RfWorst | null {
+  if (!probe) return null;
+  const items: RfWorst[] = [];
+  for (const kind of ["tcp", "http"] as const) {
+    const answer = probe[kind];
+    if (!answer || !answer.total) continue;
+    items.push({ kind, answer, share: answer.ok / answer.total });
+  }
+  if (!items.length) return null;
+  return items.reduce((a, b) => (b.share < a.share ? b : a));
+}
+
+// Источник худшего замера: подпись объясняет и «2/5 у check-host», и
+// «2/2 у Globalping» — без неё счётчики выглядели противоречием.
+function rfSourceLabel(probe: ProbeItem | undefined): string {
+  const worst = rfWorst(probe);
+  if (!worst) return "";
+  const names: string[] = [];
+  for (const part of (worst.answer.source || "").split("+")) {
+    const key = part.trim();
+    const label = key === "globalping" ? "Globalping"
+      : key === "check-host" ? "check-host" : key;
+    if (label && !names.includes(label)) names.push(label);
+  }
+  return names.join(" + ");
+}
+
+function rfKindLabel(probe: ProbeItem | undefined): string {
+  const worst = rfWorst(probe);
+  if (!worst) return "";
+  return worst.kind === "tcp" ? "TCP" : "TLS";
+}
+
 function rfCellText(probe: ProbeItem | undefined) {
   if (!probe) return "—";
-  const tcp = probe.tcp;
-  if (tcp && tcp.total) return `${tcp.ok}/${tcp.total}`;
-  const http = probe.http;
-  if (http && http.total) return `${http.ok}/${http.total}`;
+  const worst = rfWorst(probe);
+  if (worst) return `${worst.answer.ok}/${worst.answer.total}`;
   return RF_VERDICT[probe.verdict] || probe.verdict;
 }
 
@@ -79,6 +118,14 @@ function rfCellText(probe: ProbeItem | undefined) {
 function rfHint(probe: ProbeItem | undefined) {
   if (!probe) return "детекция РФ ещё не запускалась — кнопка «РФ» в строке";
   const parts: string[] = [];
+  const worst = rfWorst(probe);
+  if (worst) {
+    const kind = worst.kind === "tcp" ? "TCP" : "TLS/HTTP";
+    const verdict = RF_VERDICT[probe.verdict] || probe.verdict;
+    parts.push(`${verdict}: ${kind} ${worst.answer.ok}/${worst.answer.total} узлов РФ`
+      + ` (${Math.round(worst.share * 100)}%)`
+      + (worst.share < 0.8 ? " — ниже кворума («Детекция РФ → Кворум узлов РФ»)" : ""));
+  }
   if (probe.checked_at) parts.push(`замер ${fmtTime(probe.checked_at)}`);
   for (const kind of ["tcp", "http"] as const) {
     const answer = probe[kind];
@@ -116,6 +163,21 @@ function fmtTime(iso: string) {
     return new Date(iso).toLocaleTimeString("ru-RU", {
       hour: "2-digit", minute: "2-digit", second: "2-digit",
     });
+  } catch {
+    return iso;
+  }
+}
+
+// Время замера без даты обманывает: «11:45:00» вчерашнего прогона выглядит как
+// сегодняшний. Поэтому для не сегодняшних отметок добавляем день и месяц.
+function fmtStamp(iso: string) {
+  try {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return iso;
+    const today = new Date();
+    if (date.toDateString() === today.toDateString()) return fmtTime(iso);
+    return `${date.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" })} `
+      + fmtTime(iso);
   } catch {
     return iso;
   }
@@ -218,7 +280,7 @@ function needsRecreate(result: Result) {
 
 // Текст подтверждения кнопки «Заменить»: сценарий зависит от того, умеет ли
 // хостер менять адрес живой машины.
-function replaceConfirmText(result: Result, target: string) {
+function replaceBaseText(result: Result, target: string) {
   if (result.provider === "timeweb") {
     return `Заменить IP для ${target}?\n\n` +
       "Timeweb: публичный IPv4 закреплён за аккаунтом, а не за машиной, поэтому " +
@@ -262,23 +324,29 @@ function replaceConfirmText(result: Result, target: string) {
     "OneDash: адрес меняется у живой машины, тарификация не меняется.";
 }
 
-// Те же правила, что проверяет backend перед сменой IP (rotation._guard).
-// Считаем их заранее: иначе кнопка «Заменить» доходит до пятого шага пайпа и
-// падает на «лимит исчерпан», хотя это было известно ещё до старта.
-function rotationBlock(limits: RotationLimits | null, result: Result): string {
-  // Пересоздание машины не тратит лимит смен IP, а cooldown считается по IP
-  // сервера, который к моменту замены будет уже другим — блокировать нельзя.
+// Предупреждение о лимитах авто-ротации добавляем в конец подтверждения, но
+// запуск не блокируем: решение принимает человек, а лимит — страховка движка.
+function replaceConfirmText(result: Result, target: string, warning = "") {
+  const base = replaceBaseText(result, target);
+  if (!warning) return base;
+  return `${base}\n\n⚠ ${warning}.\nРучная замена этим не блокируется — пайп запустится.`;
+}
+
+// Те же правила, что проверяет backend перед **автоматической** ротацией
+// (rotation._guard). Дневного лимита ротаций нет; остался только cooldown на
+// сервер, и он ручную замену не блокирует — поэтому это предупреждение в
+// подсказке и в подтверждении, а не запрет. Прод 10.12: лимит «замены 9/3»
+// красил кнопку «Заменить» в красный и не давал починить ноду до полуночи.
+function rotationWarning(limits: RotationLimits | null, result: Result): string {
+  // Пересоздание машины не тратит cooldown: он считается по IP сервера,
+  // который к моменту замены будет уже другим — предупреждать не о чем.
   if (!limits || needsRecreate(result)) return "";
   const key = result.provider && result.provider_server_id
     ? `${result.provider}:${result.provider_server_id}`
     : "";
   const until = key ? limits.servers?.[key]?.until : "";
   if (until) {
-    return `сервер ротировали меньше ${limits.cooldown_hours} ч назад — cooldown до ${fmtTime(until)}`;
-  }
-  if (limits.exhausted) {
-    return `дневной лимит ротаций исчерпан (${limits.used_today}/${limits.daily_limit}) — `
-      + "поднять в «Настройки → Авторотация»";
+    return `сервер ротировали меньше ${limits.cooldown_hours} ч назад (cooldown до ${fmtTime(until)})`;
   }
   return "";
 }
@@ -309,10 +377,21 @@ export default function Checker() {
   // Адреса, чью вкладку оператор скрыл, но пайп ещё идёт: кнопку «Заменить»
   // для них держим заблокированной.
   const [runningHidden, setRunningHidden] = useState<string[]>([]);
+  // Актуальные значения для фонового опроса журнала замен: интервал создаётся
+  // один раз, поэтому замыкание не должно «замерзать» на первом рендере.
+  const panelsRef = useRef<Panel[]>([]);
+  const hiddenRef = useRef<string[]>([]);
+  useEffect(() => { panelsRef.current = panels; }, [panels]);
+  useEffect(() => { hiddenRef.current = runningHidden; }, [runningHidden]);
+  // Какая карточка сейчас снимается с журнала («Снять»/«Отменить»).
+  const [dropBusy, setDropBusy] = useState("");
   // Предполётные ограничения: дневной лимит и cooldown по серверам.
   const [limits, setLimits] = useState<RotationLimits | null>(null);
   // Детекция РФ: последний замер по каждому адресу + идущие ручные прогоны.
   const [probes, setProbes] = useState<Record<string, ProbeItem>>({});
+  // Когда последний раз опрашивали узлы РФ: без этого времени нельзя понять,
+  // актуален ли бейдж «1/2» или замер был час назад — и люди гоняют прогон зря.
+  const [probeAt, setProbeAt] = useState("");
   const [probing, setProbing] = useState(false);
   const [probingRow, setProbingRow] = useState("");
   // Свитч «нода на авторотации»: состояние приходит с сервера, выключенную
@@ -391,6 +470,36 @@ export default function Checker() {
     void init();
   }, []);
 
+  // Авто-ротация стартует на сервере сама (детекция РФ → свитч ноды), шаги при
+  // этом те же, что у кнопки «Заменить». Без опроса журнала оператор видел бы
+  // авто-замену только после перезагрузки страницы — «чёрный ящик». Здесь
+  // новая задача подхватывается и открывается панель с этапами.
+  useEffect(() => {
+    const timer = window.setInterval(() => { void pollReplaceJobs(); }, 6000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  async function pollReplaceJobs() {
+    let jobs: ReplaceJob[] = [];
+    try {
+      ({ jobs } = await api.replaceJobs());
+    } catch {
+      return; // журнал недоступен — не мешаем работе чекера
+    }
+    const live = jobs.filter((job) => job.status === "running"
+      || job.status === "pending" || job.status === "interrupted");
+    for (const job of live) {
+      const target = job.address;
+      if (panelsRef.current.some((panel) => panel.address === target)) continue;
+      if (hiddenRef.current.includes(target)) continue;
+      if (rowBusy(target)) continue;
+      upsertPanel(target, { job, steps: job.steps, log: [] });
+      setActivePanel((current) => current || target);
+      setNote(`Авторотация ${target}: ${job.step || "старт"}`);
+      void followReplace(job.id, target);
+    }
+  }
+
   async function init() {
     void loadLimits();
     void loadProbes();
@@ -413,22 +522,20 @@ export default function Checker() {
       // Рестарт панели убивает задачу в памяти: показываем, что замена
       // прервана, а не молчим до бесконечного опроса.
       const { jobs } = await api.replaceJobs();
-      // Вкладку перезагрузили — подхватываем все активные замены и все
-      // прерванные: пайпы живут на сервере, и их может быть несколько.
-      const live = jobs.filter((job) => job.status === "running" || job.status === "pending");
-      const lost = jobs.filter((job) => job.status === "error"
-        && job.message.includes("перезапускалась"));
-      const restore = [...live, ...lost].slice(0, 6);
+      // Вкладку перезагрузили — подхватываем активные и возобновлённые задачи:
+      // пайпы живут на сервере, и их может быть несколько. Старые `error`
+      // («панель перезапускалась») больше не поднимаем: бэкенд переводит их в
+      // `interrupted` и доводит сам, иначе карточка висела после каждого F5.
+      const live = jobs.filter((job) => job.status === "running"
+        || job.status === "pending" || job.status === "interrupted");
+      const restore = live.slice(0, 6);
       if (restore.length) {
         setPanels(restore.map((job) => ({
           address: job.address, job, steps: job.steps, log: [],
         })));
         const first = restore[0];
         setActivePanel(first.address);
-        setNote(live.length
-          ? `Замен в работе: ${live.length} — ${live.map((job) => job.address).join(", ")}`
-          : `Замена ${first.address} прервана перезапуском панели: `
-            + `${first.old_ip || "?"} → ${first.new_ip || "новый IP не подтверждён"}`);
+        setNote(`Замен в работе: ${live.length} — ${live.map((job) => job.address).join(", ")}`);
         for (const job of live) void followReplace(job.id, job.address);
       }
     } catch {
@@ -450,6 +557,9 @@ export default function Checker() {
       const map: Record<string, ProbeItem> = {};
       for (const item of res.items || []) map[item.address] = item;
       setProbes(map);
+      // Время батча: время по каждому адресу точнее, но если источники не
+      // заполнили `checked_at`, остаётся хотя бы время замера.
+      setProbeAt(res.created_at || "");
     } catch {
       // детекция ещё не запускалась или выключена — колонка покажет «—»
     }
@@ -493,6 +603,7 @@ export default function Checker() {
         setProbes((prev) => ({ ...prev, [target]: {
           ...item, checked_at: res.created_at || prev[target]?.checked_at,
         } }));
+        setProbeAt(res.created_at || item.checked_at || "");
         setNote(`Детекция РФ ${target}: ${RF_VERDICT[item.verdict] || item.verdict}`
           + `${item.reason ? ` — ${item.reason}` : ""}`);
       } else {
@@ -593,6 +704,33 @@ export default function Checker() {
     setActivePanel("");
   }
 
+  async function dropPanel(address: string) {
+    // «Скрыть» прячет карточку только в браузере — после перезагрузки страницы
+    // она возвращается из журнала. «Снять» убирает задачу на сервере.
+    const target = panels.find((item) => item.address === address);
+    const jobId = target?.job?.id;
+    if (!jobId) {
+      hidePanel(address);
+      return;
+    }
+    setDropBusy(address);
+    try {
+      const res = await api.replaceDrop(jobId);
+      if (res.cancelled) {
+        setNote(`Отмена ${address}: пайп остановится перед следующим необратимым шагом.`);
+        return;
+      }
+      setPanels((prev) => prev.filter((item) => item.address !== address));
+      setRunningHidden((hidden) => hidden.filter((item) => item !== address));
+      setActivePanel("");
+      setNote(`Задача ${address} снята с журнала.`);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setDropBusy("");
+    }
+  }
+
   async function replaceIp(result: Result) {
     // Детекции нет: решение принимает человек, кнопка только исполняет пайп.
     const target = result.address;
@@ -606,13 +744,8 @@ export default function Checker() {
     } catch {
       // недоступно — полагаемся на серверную проверку внутри пайпа
     }
-    const block = rotationBlock(snapshot, result);
-    if (block) {
-      setNote("");
-      setError(`Замена ${target} не запущена: ${block}.`);
-      return;
-    }
-    const agreed = window.confirm(replaceConfirmText(result, target));
+    const warning = rotationWarning(snapshot, result);
+    const agreed = window.confirm(replaceConfirmText(result, target, warning));
     if (!agreed) return;
     setError("");
     upsertPanel(target, { job: null, steps: [], log: [] });
@@ -741,47 +874,106 @@ export default function Checker() {
   }
 
   // Подсказка к «Заменить»: зависит от того, меняет хостер адрес живой машины
-  // или пересоздаёт её, и от предполётных ограничений ротации.
-  function replaceHint(result: Result, block: string) {
-    if (block) return `Заменить пока нельзя: ${block}`;
-    if (needsRecreate(result)) {
-      return `${result.provider_label || result.provider}: удалить машину и `
-        + "заказать новую с чистым IP, развернуть ноду (платно, 10–25 минут)";
-    }
-    return "Заменить IP: провайдер → DNS → Marzban → проверка туннеля";
+  // или пересоздаёт её. Лимиты авто-ротации ручную замену не блокируют —
+  // поэтому это предупреждение, а не запрет.
+  function replaceHint(result: Result, warning: string) {
+    const base = needsRecreate(result)
+      ? `${result.provider_label || result.provider}: удалить машину и `
+        + "заказать новую с чистым IP, развернуть ноду (платно, 10–25 минут)"
+      : "Заменить IP: провайдер → DNS → Marzban → проверка туннеля";
+    return warning ? `${base}\n\nВнимание: ${warning}` : base;
   }
 
-  function replaceButton(result: Result, block: string) {
+  function replaceButton(result: Result, warning: string) {
     return (
       <button
         className="btn ghost sm"
         onClick={() => replaceIp(result)}
-        disabled={!!block || rowBusy(result.address)}
-        title={replaceHint(result, block)}
+        disabled={rowBusy(result.address)}
+        title={replaceHint(result, warning)}
       >
         {rowBusy(result.address) ? "Меняю…" : "Заменить"}
       </button>
     );
   }
 
-  // Ячейка «РФ»: «2/2» бейджем + города, откуда смотрели.
+  // Ячейка «РФ»: худший замер бейджем + что именно замеряли и откуда.
   function rfCell(probe: ProbeItem | undefined) {
     if (!probe) return <span className="muted">—</span>;
+    const worst = rfWorst(probe);
+    const cities = worst?.answer.locations || "";
     return (
       <span className="rf-cell">
-        <span className={`badge ${RF_BADGE[probe.verdict] || "info"}`}>
+        <span className={`badge ${RF_BADGE[probe.verdict] || "info"}`}
+              title={rfHint(probe)}>
           {rfCellText(probe)}
         </span>
         <span className="muted small rf-city">
-          {probe.tcp?.locations || probe.http?.locations || ""}
+          {[rfKindLabel(probe), rfSourceLabel(probe), cities].filter(Boolean).join(" · ")}
         </span>
       </span>
     );
   }
 
+  // Детали РФ для развёрнутой карточки: на телефоне подсказка бейджа (title)
+  // недоступна — её показывает только мышь. Поэтому вердикт, оба замера и
+  // арбитраж NeuroCat выводим обычным текстом, без обрезки.
+  function rfDetails(probe: ProbeItem | undefined) {
+    if (!probe) {
+      return <span className="muted">детекция РФ ещё не запускалась</span>;
+    }
+    const worst = rfWorst(probe);
+    const verdict = RF_VERDICT[probe.verdict] || probe.verdict;
+    return (
+      <div className="rf-details">
+        <div className="rf-verdict">
+          <span className={`badge ${RF_BADGE[probe.verdict] || "info"}`}>{verdict}</span>
+          {worst && (
+            <span className="muted small">
+              решает худший замер: {rfKindLabel(probe)} {worst.answer.ok}/
+              {worst.answer.total} ({Math.round(worst.share * 100)}%)
+            </span>
+          )}
+          {probe.checked_at && (
+            <span className="muted small">замер {fmtTime(probe.checked_at)}</span>
+          )}
+        </div>
+        {(["tcp", "http"] as const).map((kind) => {
+          const answer = probe[kind];
+          if (!answer) return null;
+          const share = answer.total ? answer.ok / answer.total : 0;
+          const badge = share >= 0.8 ? "ok" : share > 0 ? "warn" : "err";
+          const meta = [
+            answer.source,
+            answer.latency_ms != null ? `${Math.round(answer.latency_ms)} мс` : "",
+          ].filter(Boolean).join(" · ");
+          return (
+            <div className="rf-row" key={kind}>
+              <div className="rf-row-head">
+                <span className="rf-row-kind">{kind === "tcp" ? "TCP" : "TLS"}</span>
+                <span className={`badge ${badge}`}>
+                  {answer.ok}/{answer.total}
+                </span>
+                {meta && <span className="muted small">{meta}</span>}
+                {share < 0.8 && (
+                  <span className="muted small">ниже кворума</span>
+                )}
+              </div>
+              {answer.locations && (
+                <div className="rf-row-text muted">{answer.locations}</div>
+              )}
+              {answer.detail && <div className="rf-row-text">{answer.detail}</div>}
+            </div>
+          );
+        })}
+        {probe.reason && <div className="rf-row-text">{probe.reason}</div>}
+      </div>
+    );
+  }
+
   // Карточка ноды на телефоне: свёрнутая — адрес, IP и свитч в одной строке,
   // ниже полоска «2/2 · РФ · Заменить · пинг»; детали открываются шевроном.
-  function renderCard(result: Result, block: string) {
+  function renderCard(result: Result, warning: string) {
     const probe = probes[result.address];
     const isOn = enabled[result.address] !== false;
     const open = opened.includes(result.address);
@@ -789,7 +981,7 @@ export default function Checker() {
     return (
       <article
         key={result.address}
-        className={`node-card${open ? " open" : ""}${isOn ? "" : " off"}`}
+        className={`node-card${open ? " open" : ""}`}
       >
         <div className="node-main">
           <button
@@ -828,17 +1020,33 @@ export default function Checker() {
         <div className="node-tools">
           {probe
             ? (
-              <span className={`badge ${RF_BADGE[probe.verdict] || "info"}`}>
+              // Тап по «1/2» разворачивает детали: на телефоне title не
+              // читается, а цифра — самое очевидное место для подробностей.
+              <button
+                type="button"
+                className={`badge badge-hit ${RF_BADGE[probe.verdict] || "info"}`}
+                onClick={() => toggleOpen(result.address)}
+                aria-expanded={open}
+                aria-label={`Детали детекции РФ: ${rfCellText(probe)}`}
+                title={rfHint(probe)}
+              >
                 {rfCellText(probe)}
-              </span>
+              </button>
             )
             : (
               <span className="badge info" title="Детекция РФ ещё не запускалась">
                 —
               </span>
             )}
+          {probe && (rfKindLabel(probe) || rfSourceLabel(probe)) && (
+            <span className="muted small rf-source"
+                  title={`Детекция РФ: вердикт по худшему замеру — ${
+                    [rfKindLabel(probe), rfSourceLabel(probe)].filter(Boolean).join(" ")}`}>
+              {"РФ · " + [rfKindLabel(probe), rfSourceLabel(probe)].filter(Boolean).join(" · ")}
+            </span>
+          )}
           {probeButton(result)}
-          {replaceButton(result, block)}
+          {replaceButton(result, warning)}
           <span className="spacer" />
           <span className="node-stat">
             {result.latency_ms != null ? `${Math.round(result.latency_ms)} мс` : "—"}
@@ -855,7 +1063,7 @@ export default function Checker() {
               {result.loss_pct != null ? `${result.loss_pct}%` : "—"}
             </dd></div>
             <div className="full"><dt>Локация</dt><dd>{result.remark || "—"}</dd></div>
-            <div className="full"><dt>Детекция РФ</dt><dd>{rfCell(probe)}</dd></div>
+            <div className="full"><dt>Детекция РФ</dt><dd>{rfDetails(probe)}</dd></div>
             <div><dt>Авторотация</dt><dd>
               {isOn
                 ? <span className="badge ok">включена</span>
@@ -876,6 +1084,29 @@ export default function Checker() {
       </article>
     );
   }
+
+  // Насколько свеж замер РФ: бейдж в шапке предупреждает, если он старше
+  // получаса (авто-детекция идёт каждые 20 минут) — чтобы не гадать, актуален
+  // ли вердикт «1/2», и не гонять прогон «на всякий случай».
+  // Берём самое свежее время по адресам: ручной прогон одного адреса не должен
+  // выглядеть как «вся подписка проверена только что».
+  const probeStamps = Object.values(probes)
+    .map((item) => item.checked_at || "")
+    .filter(Boolean)
+    .sort();
+  const probeNewest = probeStamps.length ? probeStamps[probeStamps.length - 1] : probeAt;
+  const probeOldest = probeStamps.length ? probeStamps[0] : "";
+  const probeAgeMin = probeNewest
+    ? Math.max(0, Math.round((Date.now() - new Date(probeNewest).getTime()) / 60000))
+    : null;
+  const probeStale = probeAgeMin == null || probeAgeMin > 30;
+  const probeAgeText = probeAgeMin == null
+    ? "замера ещё не было"
+    : probeAgeMin < 1 ? "меньше минуты назад" : `${probeAgeMin} мин назад`;
+  const probeSpread = probeOldest && probeNewest
+    && fmtStamp(probeOldest) !== fmtStamp(probeNewest)
+    ? ` · самый старый замер ${fmtStamp(probeOldest)}`
+    : "";
 
   return (
     <div>
@@ -910,6 +1141,8 @@ export default function Checker() {
           onSelect={setActivePanel}
           onHide={() => hidePanel(activeRow.address)}
           onRetry={panelRow ? () => replaceIp(panelRow) : undefined}
+          onDrop={activeRow.job ? () => dropPanel(activeRow.address) : undefined}
+          dropBusy={dropBusy === activeRow.address}
         />
       )}
 
@@ -928,16 +1161,21 @@ export default function Checker() {
                 </span>
               );
             })()}
-            {limits && limits.daily_limit > 0 && (
-              <span
-                className={`badge ${limits.exhausted ? "err" : "info"}`}
-                title={limits.exhausted
-                  ? "Дневной лимит ротаций исчерпан — «Заменить» заблокировано до завтра"
-                  : "Сколько замен IP осталось на сегодня"}
-              >
-                замены {limits.used_today}/{limits.daily_limit}
-              </span>
-            )}
+            {/* Актуальность детекции РФ: время последнего опроса узлов Москвы и
+                СПб + сколько минут назад. Без него непонятно, «1/2» — свежий
+                замер или утренний, и прогон запускают зря. */}
+            <span
+              className={`badge ${probeStale ? "warn" : "info"}`}
+              title={probeNewest
+                ? `Последняя детекция РФ: ${fmtStamp(probeNewest)} (${probeAgeText})`
+                  + ` · адресов с замером: ${Object.keys(probes).length}`
+                  + probeSpread
+                  + (probeStale ? " · замер устарел, нажмите «РФ»" : "")
+                  + " · кнопка «РФ» рядом запускает новый замер"
+                : "Детекция РФ ещё не запускалась — нажмите «РФ», чтобы опросить узлы Москвы и СПб"}
+            >
+              {probeNewest ? `РФ ${fmtStamp(probeNewest)}` : "РФ —"}
+            </span>
             <span className="muted small">
               {busy
                 ? "проверяю…"
@@ -1003,7 +1241,7 @@ export default function Checker() {
         {/* Телефон: компактные строки-карточки вместо широкой таблицы. */}
         {rows.length > 0 && (
           <div className="node-list only-phone">
-            {rows.map((result) => renderCard(result, rotationBlock(limits, result)))}
+            {rows.map((result) => renderCard(result, rotationWarning(limits, result)))}
           </div>
         )}
         {rows.length > 0 && (
@@ -1028,12 +1266,9 @@ export default function Checker() {
             </thead>
             <tbody>
               {rows.map((result) => {
-                const block = rotationBlock(limits, result);
+                const warning = rotationWarning(limits, result);
                 return (
-                <tr
-                  key={result.address}
-                  className={enabled[result.address] === false ? "row-off" : undefined}
-                >
+                <tr key={result.address}>
                   <td className="switch-cell" data-label="Вкл">
                     <NodeSwitch
                       checked={enabled[result.address] !== false}
@@ -1104,7 +1339,7 @@ export default function Checker() {
                   <td className="actions" data-label="Действия">
                     <div className="row" style={{ gap: 4 }}>
                       {probeButton(result)}
-                      {replaceButton(result, block)}
+                      {replaceButton(result, warning)}
                     </div>
                   </td>
                 </tr>

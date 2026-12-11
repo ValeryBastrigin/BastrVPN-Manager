@@ -268,9 +268,13 @@ def reason_summary(snapshot: dict) -> str:
         parts.append(f"{fails} прогонов подряд без ответа")
 
     contours = snapshot.get("contours") or {}
+    if not isinstance(contours, dict):
+        contours = {}
     red = int(snapshot.get("red_contours") or 0)
     triples = []
     for kind, item in contours.items():
+        if not isinstance(item, dict):
+            continue
         total = int(item.get("total") or 0)
         if not total:
             continue
@@ -284,11 +288,19 @@ def reason_summary(snapshot: dict) -> str:
         parts.append(f"вердикт детекции: {verdict}")
 
     canary = snapshot.get("canary") or {}
-    if canary.get("status") == "down":
-        parts.append(f"эталон {canary.get('target')} недоступен из РФ — "
-                     "похоже на белые списки, а не на смерть IP")
+    if isinstance(canary, str):
+        # Авторежим кладёт в снимок «почему меняем» только имя статуса
+        # (`canary: "ok"`), а диагностика — словарь с целью и деталями.
+        # Без нормализации `canary.get` падал AttributeError на первом же шаге
+        # пайпа: замена обрывалась до удаления машины (прод 10.12, de3/nl1).
+        canary = {"status": canary}
+    if isinstance(canary, dict) and canary.get("status") == "down":
+        parts.append(f"эталон {canary.get('target') or 'контрольный адрес'} недоступен "
+                     "из РФ — похоже на белые списки, а не на смерть IP")
 
     check = snapshot.get("check") or {}
+    if not isinstance(check, dict):
+        check = {}
     if check.get("detail"):
         parts.append(str(check["detail"])[:160])
     elif check.get("status") and check["status"] != "ok":

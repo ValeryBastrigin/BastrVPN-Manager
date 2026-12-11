@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 from sqlmodel import Session, select
 
-from ..models import RotationLog, ServerNode, Setting, utcnow
+from ..models import RotationLog, RotationTarget, ServerNode, Setting, utcnow
 from .providers.base import ProviderError
 from .providers.registry import get_provider
 from . import notifications, ownership, rfprobe, settings_store, telegram
@@ -74,30 +74,21 @@ def _is_fresh(stamp: str, now: datetime) -> bool:
 
 
 
-def _guard(db: Session, settings: dict, provider: str, server_id: str) -> None:
-    """Страховки перед сменой IP. `0` = ограничение выключено.
+def _guard(db: Session, settings: dict, provider: str, server_id: str,
+           manual: bool = False) -> None:
+    """Страховка перед сменой IP: cooldown на сервер. `0` = выключено.
 
-    Лимит и cooldown придуманы против «пайп ушёл в цикл и жжёт деньги», но
-    ручные замены оператор может не ограничивать: обнулил в настройках —
-    пайп не блокируется.
+    Дневного лимита ротаций нет: он считал все замены за сутки и после серии
+    ручных работ запрещал починку ноды до полуночи (прод 10.12: «замены 9/3»).
+    От «пайпа, ушедшего в цикл» защищают cooldown, `REORDER_GUARD` и строгий
+    гейт детекции РФ (ротация только по свежей красной серии текущего IP).
+
+    `manual=True` — запуск человеком (кнопка «Заменить»): cooldown его не
+    блокирует, это ограничение автоматики. От случайного дубля ручную замену
+    защищает `replace.running(address)`.
     """
-    limit = settings_store.get_int(db, "rotation_daily_limit", 3)
-    if limit > 0:
-        # created_at — timezone-aware поле: naive datetime.utcnow() ломает SQL-биндинг
-        # («Datetime values must have timezone information»).
-        today = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-        rows = db.exec(select(RotationLog).where(RotationLog.created_at >= today)).all()
-        used = len([r for r in rows if r.status != "error"])
-        # Параллельные замены проходят проверку одновременно и ещё не успевают
-        # записать RotationLog, поэтому считаем и активные пайпы: иначе три
-        # запуска при лимите 1 прошли бы все.
-        from . import replace as replace_service  # локально: replace импортирует нас
-        active = replace_service.running_count()
-        if used + active > limit:
-            raise ProviderError(
-                f"дневной лимит ротаций исчерпан ({min(used + active, limit)} из {limit}); "
-                "отключить — «Настройки → Авторотация → Лимит ротаций в сутки» = 0"
-            )
+    if manual:
+        return
     cooldown = settings_store.get_int(db, "rotation_cooldown_hours", 6)
     if cooldown <= 0:
         return
@@ -136,9 +127,29 @@ def _finish_log(db: Session, entry: RotationLog, status: str, new_ip: str = "",
 
 
 def _node_for_ip(db: Session, ip: str) -> ServerNode | None:
+    """Живая нода по адресу, а не первая попавшаяся запись.
+
+    На один IP в базе бывает несколько строк: нормальная (с хостером и id
+    сервиса) и фантом от «Автоноды» — `node-<ip>` без провайдера, часто уже
+    `removed`. `first()` брал фантом, и движок отвечал «нода не найдена —
+    менять IP нечем», хотя машина жива (прод 10.12: pl1 31.58.235.212 —
+    вторая запись #41 без хостера перекрывала #47).
+    """
     if not ip:
         return None
-    return db.exec(select(ServerNode).where(ServerNode.ip == ip)).first()
+    rows = db.exec(select(ServerNode).where(ServerNode.ip == ip)).all()
+    if not rows:
+        return None
+
+    def rank(node: ServerNode) -> tuple:
+        return (
+            (node.status or "") == "removed",
+            not (node.provider and node.provider_server_id),
+            (node.status or "") != "connected",
+            node.id or 0,
+        )
+
+    return sorted(rows, key=rank)[0]
 
 
 def _record(db: Session, *, severity: str, title: str, body: str, address: str,
@@ -238,21 +249,20 @@ async def _wait_new_ip(provider, server_id: str, old_ip: str,
 
 
 def guard_report(db: Session) -> dict:
-    """Что помешает запустить ротацию прямо сейчас.
+    """Что помешает запустить **автоматическую** ротацию прямо сейчас.
 
     `_guard` бросает ошибку на шаге «смена IP» — это уже пятый этап пайпа:
-    оператор видит зелёные «адрес/нода/домен», а потом красное «лимит
-    исчерпан». Поэтому те же правила считаем заранее и отдаём в UI, чтобы
-    кнопка «Заменить» была заблокирована с понятной причиной.
+    оператор видит зелёные «адрес/нода/домен», а потом красное «cooldown».
+    Поэтому то же правило считаем заранее и отдаём в UI, чтобы было видно
+    состояние авторежима.
+
+    Дневного лимита ротаций нет: он блокировал починку нод после серии
+    ручных замен. Ручная кнопка «Заменить» не блокируется и cooldown'ом
+    (`rotation.execute(manual=True)`), поэтому UI показывает предупреждение,
+    а не запрещает запуск.
     """
-    limit = settings_store.get_int(db, "rotation_daily_limit", 3)
     cooldown = settings_store.get_int(db, "rotation_cooldown_hours", 6)
     now = utcnow()
-    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    rows = db.exec(select(RotationLog).where(RotationLog.created_at >= today)).all()
-    # Неудачные попытки (нет баланса, отказ API) лимит не расходуют — так же,
-    # как в _guard.
-    used = len([row for row in rows if row.status != "error"])
 
     servers: dict[str, dict] = {}
     since = now - timedelta(hours=cooldown)
@@ -280,21 +290,274 @@ def guard_report(db: Session) -> dict:
 
     return {
         "now": now.isoformat(timespec="seconds"),
-        "daily_limit": limit,
-        "used_today": used,
-        "left_today": max(0, limit - used) if limit > 0 else None,
-        "exhausted": limit > 0 and used >= limit,
+        # Ручная замена не блокируется cooldown'ом: это ограничение авторежима.
+        "manual_allowed": True,
         "cooldown_hours": cooldown,
         "servers": servers,
     }
 
 
-async def execute(provider_key: str, server_id: str, db: Session, settings: dict,
-                  strategy: str | None = None, notify: bool = True) -> dict:
-    """Смена IP / пересоздание сервера.
+def _is_capacity_limit(text: str) -> bool:
+    """Отказ из-за занятой ёмкости аккаунта — лечится ожиданием.
 
-    `notify=False` — вызов из пайпа «Заменить»: он пишет одно сводное событие
-    с причиной и шагами, дубль в ленте не нужен.
+    Aeza отвечает по-разному: `Service limit exceeded` (5/5 сервисов),
+    `shared-vds: available 0` (нет свободных машин в пуле), нехватка IPv4.
+    Все они проходят через `_describe_http` и содержат «лимит»/`limit`.
+    А вот дневной лимит смен IP (`Account.configuration.ip.daily`) повтором не
+    лечится — счётчик суточный, поэтому такие ошибки не ретраим.
+    """
+    low = (text or "").lower()
+    if any(stop in low for stop in ("смен ip", "configuration.ip", "ip.daily")):
+        return False
+    return any(marker in low for marker in
+               ("лимит", "limit", "available 0", "resources", "ресурс"))
+
+
+def _created_service(created: dict | None) -> tuple[str, str]:
+    """id и IP новой машины из ответа провайдера на заказ.
+
+    Hostes отвечает `{"service": {"id", "ip"}}`, Aeza — вложенным ответом
+    `/services/orders`. Без этого id пересозданная машина оставалась «ничьей»:
+    нода продолжала смотреть на удалённый сервер, и следующий прогон падал с
+    «сервер уже удалён» (прод 10.12, de1/pl1).
+    """
+    if not isinstance(created, dict):
+        return "", ""
+    holders: list[dict] = []
+
+    def push(value) -> None:
+        if isinstance(value, dict) and value not in holders:
+            holders.append(value)
+
+    push(created.get("service"))
+    push(created)
+    response = created.get("response")
+    push(response)
+    if isinstance(response, dict):
+        push(response.get("data"))
+        items = response.get("items") or response.get("services") or []
+        if isinstance(items, list) and items:
+            push(items[0])
+    for holder in holders:
+        new_id = str(holder.get("id") or holder.get("serviceId") or "").strip()
+        new_ip = str(holder.get("ip") or holder.get("ipv4") or "").strip()
+        if new_id:
+            return new_id, new_ip
+    return "", ""
+
+
+def _node_by_server_id(db: Session, provider_key: str, server_id: str) -> ServerNode | None:
+    return db.exec(select(ServerNode).where(
+        ServerNode.provider == provider_key,
+        ServerNode.provider_server_id == str(server_id))).first()
+
+
+# Окно защиты от двойной покупки: если заказ уже прошёл, а провайдер не вернул
+# id новой машины, нода остаётся на старом sid. Без этого окна следующий тик
+# (10 минут) купил бы ещё одну машину.
+REORDER_GUARD = timedelta(hours=2)
+
+
+def _recent_recreate(db: Session, provider_key: str, server_id: str) -> RotationLog | None:
+    cutoff = utcnow() - REORDER_GUARD
+    rows = db.exec(select(RotationLog).where(
+        RotationLog.provider == provider_key,
+        RotationLog.provider_server_id == str(server_id),
+        RotationLog.strategy == "recreate",
+        RotationLog.status == "done")).all()
+    return next((row for row in rows
+                 if row.created_at and row.created_at >= cutoff), None)
+
+
+async def _relink_after_recreate(db: Session, settings: dict, provider, old_server_id: str,
+                                 old_ip: str, new_id: str, new_ip: str) -> dict:
+    """Перевесить ноду на новую машину: ServerNode, свитчи, Marzban, DNS.
+
+    Пересоздание — это новый сервер, а не новый адрес у старого. Пока привязки
+    не переписаны, панель продолжала считать ноду мёртвой и каждый прогон
+    пыталась «пересоздать» уже удалённый сервер.
+    """
+    report: dict = {"new_id": new_id, "new_ip": new_ip, "node": "",
+                    "targets": 0, "marzban": "", "dns": []}
+    if db is None:  # ручной вызов без базы (тесты/CLI) — нечего перевязывать
+        return report
+    node = _node_by_server_id(db, provider.key, old_server_id)
+    # По удалённому серверу IP из списка не приходит (`current is None`) — берём
+    # адрес ноды, иначе DNS, хосты Marzban и свитч по IP остались бы на мёртвой
+    # машине.
+    old_ip = (old_ip or "").strip() or (str(node.ip or "").strip() if node else "")
+    if node is not None:
+        if new_id:
+            node.provider_server_id = str(new_id)
+        if new_ip:
+            node.ip = new_ip
+        node.status = "deploying"
+        node.updated_at = utcnow()
+        db.add(node)
+        db.commit()
+        db.refresh(node)
+        report["node"] = node.name or ""
+
+    rows = db.exec(select(RotationTarget).where(
+        RotationTarget.provider_server_id == str(old_server_id))).all()
+    for row in rows:
+        if new_id:
+            row.provider_server_id = str(new_id)
+            row.provider = row.provider or provider.key
+            row.updated_at = utcnow()
+            db.add(row)
+            report["targets"] += 1
+    if old_ip and new_ip and old_ip != new_ip:
+        legacy = db.get(RotationTarget, old_ip)
+        if legacy is not None:
+            fresh = db.get(RotationTarget, new_ip)
+            if fresh is None:
+                fresh = RotationTarget(address=new_ip,
+                                       auto_rotation=legacy.auto_rotation,
+                                       strategy=legacy.strategy or "",
+                                       provider=legacy.provider or provider.key,
+                                       provider_server_id=str(new_id or ""),
+                                       note=legacy.note or "")
+                db.add(fresh)
+            else:
+                fresh.provider_server_id = str(new_id or fresh.provider_server_id)
+            db.delete(legacy)
+            report["targets"] += 1
+    db.commit()
+
+    # Marzban: адрес ноды и хосты указывали на удалённую машину.
+    if node is not None and node.marzban_node_id and new_ip:
+        try:
+            client = marzban_client(settings)
+            await client.update_node(node.marzban_node_id, address=new_ip)
+            try:
+                await client.reattach(node.marzban_node_id)
+                report["marzban"] = "reattached"
+            except Exception as exc:  # noqa: BLE001
+                report["marzban"] = f"адрес обновлён, reattach: {exc}"
+            if settings_store.get_bool(db, "rotation_hosts_sync") and old_ip:
+                try:
+                    hosts = await client.sync_hosts_address(old_ip, new_ip)
+                    report["marzban"] += f", хостов {len(hosts)}"
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("хосты Marzban не перевешены: %s", exc)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("нода Marzban не перевешена на %s: %s", new_ip, exc)
+            report["marzban"] = f"ошибка: {exc}"
+
+    # DNS: домен из подписки должен указывать на новую машину.
+    if old_ip and new_ip and old_ip != new_ip:
+        from . import dns  # локально: модуль нужен только на этом шаге
+        resolver = dns.dns_client(settings)
+        if resolver.configured:
+            try:
+                for name in await resolver.names_for_ip(old_ip):
+                    try:
+                        await resolver.upsert(name, new_ip)
+                        report["dns"].append(name)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("DNS %s не перевешен на %s: %s", name, new_ip, exc)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("DNS: список записей для %s недоступен: %s", old_ip, exc)
+    return report
+
+
+async def _replace_missing(db: Session, settings: dict, provider, server_id: str,
+                           old_ip: str) -> dict:
+    """Сервер удалён, а замены нет: привязать уже заказанную или купить новую.
+
+    Раньше здесь была ошибка «пересоздавать нечего, нужен ручной заказ»: движок
+    останавливался и ждал оператора. Для отказоустойчивости панель закрывает
+    дыру сама — но без дублей заказов, поэтому сначала ищет готовую машину с
+    тем же именем, которая ещё ни к какой ноде не привязана.
+    """
+    node = _node_by_server_id(db, provider.key, server_id) if db is not None else None
+    name = (node.name or "").strip() if node else ""
+    servers = await provider.list_servers()
+    if str(server_id) in {str(item.id) for item in servers}:
+        raise ProviderError(
+            f"{provider.label}: сервер #{server_id} снова в списке аккаунта — "
+            f"повторите ротацию")
+    bound = {str(item.provider_server_id)
+             for item in (db.exec(select(ServerNode)).all() if db is not None else [])
+             if item.provider == provider.key and item.provider_server_id}
+    spare = next((item for item in servers
+                  if name and str(item.name or "").strip().lower() == name.lower()
+                  and str(item.id) not in bound), None)
+    if spare is not None:
+        link = await _relink_after_recreate(db, settings, provider, server_id, old_ip,
+                                           str(spare.id), str(spare.ip or ""))
+        log.info("%s: сервер #%s уже заказан заново (%s, %s) — привязал без заказа",
+                 provider.key, server_id, spare.id, spare.ip)
+        return {"status": "relinked", "old_ip": old_ip, "provider": provider.key,
+                "new_ip": spare.ip, "new_id": str(spare.id),
+                "created": {"service": {"id": spare.id, "ip": spare.ip}},
+                "link": link, "next": "разверните ноду через модуль «Автонода»"}
+
+    if not getattr(provider, "order_without_config", False):
+        raise ProviderError(
+            f"{provider.label}: сервер #{server_id} уже удалён, конфигурацию для "
+            f"повторного заказа прочитать негде — нужен ручной заказ")
+    recent = _recent_recreate(db, provider.key, server_id)
+    if recent is not None:
+        raise ProviderError(
+            f"{provider.label}: сервер #{server_id} уже заказан заново "
+            f"({recent.created_at:%d.%m %H:%M} UTC), но провайдер не вернул id/IP — "
+            f"привязку сделать нечем. Повторный заказ не делаю "
+            f"(защита {int(REORDER_GUARD.total_seconds() // 3600)} ч)")
+    config = {"name": name} if name else None
+    created = await _order_with_limit_retry(provider, config)
+    new_id, new_ip = _created_service(created)
+    link = await _relink_after_recreate(db, settings, provider, server_id, old_ip,
+                                       new_id, new_ip)
+    log.info("%s: сервер #%s удалён — заказан новый #%s (%s)",
+             provider.key, server_id, new_id or "?", new_ip or "ip ещё не выдан")
+    return {"status": "created", "old_ip": old_ip, "provider": provider.key,
+            "new_ip": new_ip, "new_id": new_id, "created": created, "link": link,
+            "next": "разверните ноду через модуль «Автонода»"}
+
+
+async def _order_with_limit_retry(provider, config: dict | None, attempts: int = 30,
+                                  pause: float = 20.0) -> dict:
+    """Заказ новой машины после удаления — с ожиданием свободного места.
+
+    Провайдер (Aeza) считает удалённый сервис в квоте, пока его карточка не
+    исчезнет из аккаунта, поэтому заказ сразу после `delete_server` падает с
+    `Service limit exceeded`. Нода в этот момент уже без машины, откатиться
+    некуда — поэтому не хороним её, а ждём освобождения слота и повторяем
+    (на проде слот освободился через ~4 минуты). Остальные ошибки (баланс,
+    валидация заказа, дневной лимит смен IP) не ретраятся: они не исчезнут.
+    """
+    order = provider.create_server
+    last: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return await order(config) if config else await order()
+        except ProviderError as exc:
+            if not _is_capacity_limit(str(exc)):
+                raise
+            last = exc
+            log.warning("заказ %s: %s — попытка %s/%s, пауза %.0f с",
+                        provider.key, exc, attempt, attempts, pause)
+            if attempt < attempts:
+                await asyncio.sleep(pause)
+    raise ProviderError(
+        f"{provider.key}: заказ не прошёл — лимит провайдера не освободился за "
+        f"{int(attempts * pause / 60)} мин ({last}). Сервер удалён, нужен ручной заказ"
+    )
+
+
+async def execute(provider_key: str, server_id: str, db: Session, settings: dict,
+                  strategy: str | None = None, notify: bool = True,
+                  manual: bool = False) -> dict:
+    """Смена IP / пересоздание сервера напрямую, без пайпа шагов.
+
+    Используется только ручным API (`POST /rotation/execute`) и служебными
+    вызовами: авто-ротация теперь запускает тот же пайп, что кнопка
+    «Заменить» (`replace.start`), — с установкой ноды, Marzban и DNS.
+
+    `manual=True` — запуск человеком: cooldown сервера не проверяется, это
+    страховка автоматики.
     """
     provider = get_provider(provider_key, settings)
     # Стратегию определяет провайдер: Aeza и Hostes не меняют адрес живой
@@ -304,7 +567,7 @@ async def execute(provider_key: str, server_id: str, db: Session, settings: dict
         strategy = policy.provider_strategy(db, provider_key)
     if not provider.configured:
         raise ProviderError(f"{provider.label}: не задан API-ключ")
-    _guard(db, settings, provider_key, server_id)
+    _guard(db, settings, provider_key, server_id, manual=manual)
 
     servers = await provider.list_servers()
     current = next((s for s in servers if s.id == server_id), None)
@@ -360,12 +623,54 @@ async def execute(provider_key: str, server_id: str, db: Session, settings: dict
                     "provider": provider_key, "hosts": hosts,
                     "details": {key: result.get(key) for key in
                                 ("charged", "ips", "price_checked", "currency",
-                                 "released", "kept_old")
+                                 "released", "kept_old", "guest_applied",
+                                 "api_only", "note")
                                 if result.get(key) is not None}}
 
         # Заказ новой машины — платная операция, а удаление идёт первым: без
         # проверки цены и баланса нехватка денег оставила бы проект без сервера.
+        if current is None:
+            # Провайдер уже не показывает сервис в списке. Если карточка лежит
+            # в `deleted` (Aeza держит её после удаления), пересоздавать нечего:
+            # иначе каждый тик авторотации упирался в «сервер в недопустимом
+            # статусе» и слал ошибку, хотя машины давно нет.
+            details = getattr(provider, "server_details", None)
+            card = {}
+            if callable(details):
+                try:
+                    card = await details(server_id) or {}
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("карточка %s/%s не прочитана: %s",
+                                provider_key, server_id, exc)
+            if str(card.get("status") or "").lower() in {"deleted", "destroyed"}:
+                # Машины нет, но нода жива: закрываем дыру сами — привязываем
+                # уже заказанную замену или покупаем новую (Hostes умеет
+                # заказывать из настроек почасовки). Раньше здесь была ошибка
+                # «пересоздавать нечего», и каждая нода ждала оператора.
+                missing = await _replace_missing(db, settings, provider, server_id, old_ip)
+                _finish_log(db, entry, "done", str(missing.get("new_ip") or ""),
+                            f"missing: {missing}")
+                if notify:
+                    _record(db, severity="ok",
+                            title=f"Ротация: сервер #{server_id} пересоздан",
+                            body=f"{provider.label} · новый сервер: "
+                                 f"{missing.get('new_id') or '?'} "
+                                 f"({missing.get('new_ip') or 'ip ещё не выдан'})",
+                            address=old_ip, provider=provider_key,
+                            server_id=str(server_id),
+                            extra={"old_ip": old_ip, "strategy": "recreate",
+                                   "new_id": missing.get("new_id"),
+                                   "link": missing.get("link")})
+                await telegram.notify(
+                    settings,
+                    f"🔄 <b>Ротация (пересоздание)</b>\n{provider.label} #{server_id}\n"
+                    f"новый сервер: {missing.get('new_id') or '?'} "
+                    f"({missing.get('new_ip') or 'ip ещё не выдан'})\n"
+                    "Дальше — модуль «Автонода» для развёртывания."
+                )
+                return missing
         node_for_rebind = _node_for_ip(db, old_ip)
+
         if node_for_rebind is not None:
             rebound = await rebind_stale_binding(db, provider, node_for_rebind)
             if rebound:
@@ -384,22 +689,52 @@ async def execute(provider_key: str, server_id: str, db: Session, settings: dict
         quote = {}
         if callable(preview) and config:
             quote = await preview(config)
+        # Удаление необратимо: если не знаем, что заказывать вместо машины,
+        # лучше отменить ротацию, чем остаться без сервера (прод 10.12: nl1
+        # удалили, а заказ ушёл пустышкой `aeza_order_payload`).
+        if callable(load_config) and not config:
+            raise ProviderError(
+                f"{provider.label}: не удалось прочитать конфигурацию #{server_id} "
+                f"для повторного заказа. Сервер не удалён, ротация отменена"
+            )
         await provider.delete_server(server_id)
-        created = await provider.create_server(config) if config else await provider.create_server()
-        _finish_log(db, entry, "done", "", f"recreate: {created}; quote: {quote}")
+
+        # Место в лимите провайдера освобождается не мгновенно: у Aeza карточка
+        # удалённого сервиса ещё числится в квоте (5/5 у Shared), и заказ сразу
+        # после удаления падает с `Service limit exceeded` — а машины уже нет.
+        # Прод 10.12: так остался без сервера nl1 (#2090217), деньги не списались,
+        # но нода умерла. Ждём исчезновения сервиса и повторяем заказ.
+        gone = getattr(provider, "wait_gone", None)
+        if callable(gone):
+            try:
+                if not await gone(server_id):
+                    log.warning("сервис %s не исчез из аккаунта %s за отведённое время",
+                                server_id, provider_key)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("ожидание удаления %s: %s", server_id, exc)
+        created = await _order_with_limit_retry(provider, config)
+        new_id, new_ip = _created_service(created)
+        link = await _relink_after_recreate(db, settings, provider, server_id, old_ip,
+                                           new_id, new_ip)
+        _finish_log(db, entry, "done", new_ip,
+                    f"recreate: {created}; quote: {quote}; new_id: {new_id}; link: {link}")
         if notify:
             _record(db, severity="ok",
                     title=f"Ротация: сервер #{server_id} пересоздан",
-                    body=f"{provider.label} · новый сервер: {created}",
+                    body=f"{provider.label} · новый сервер: {new_id or created} "
+                         f"({new_ip or 'ip ещё не выдан'})",
                     address=old_ip, provider=provider_key, server_id=str(server_id),
-                    extra={"old_ip": old_ip, "created": created, "strategy": "recreate"})
+                    extra={"old_ip": old_ip, "created": created, "strategy": "recreate",
+                           "new_id": new_id, "new_ip": new_ip, "link": link})
         await telegram.notify(
             settings,
             f"🔄 <b>Ротация (пересоздание)</b>\n{provider.label} #{server_id} удалён\n"
-            f"новый сервер: {created}\nДальше — модуль «Автонода» для развёртывания.",
+            f"новый сервер: {new_id or '?'} ({new_ip or 'ip ещё не выдан'})\n"
+            "Дальше — модуль «Автонода» для развёртывания.",
         )
         return {"status": "created", "old_ip": old_ip, "provider": provider_key,
-                "created": created, "next": "разверните ноду через модуль «Автонода»"}
+                "created": created, "new_id": new_id, "new_ip": new_ip,
+                "link": link, "next": "разверните ноду через модуль «Автонода»"}
     except Exception as exc:
         _finish_log(db, entry, "error", "", f"{type(exc).__name__}: {exc}")
         if notify:
@@ -444,6 +779,21 @@ async def resolve_node_by_ip(db: Session, settings: dict, address: str) -> Serve
         )).first()
         if known:
             return known
+        # Запись могла появиться без привязки (ноду завели вручную или она
+        # потеряла провайдера): дозаполняем её, иначе на каждый поиск плодится
+        # дубль ServerNode, а пайп замены видит «provider пуст».
+        orphan = db.exec(select(ServerNode).where(
+            ServerNode.ip == address)).first()
+        if orphan is not None and not orphan.provider:
+            orphan.provider = key
+            orphan.provider_server_id = match.id
+            orphan.name = orphan.name or match.name or address
+            db.add(orphan)
+            db.commit()
+            db.refresh(orphan)
+            log.info("нода %s привязана к %s #%s (запись дозаполнена)",
+                     address, key, match.id)
+            return orphan
         node = ServerNode(name=match.name or address, ip=address, provider=key,
                           provider_server_id=match.id, status="connected")
         db.add(node)
@@ -495,7 +845,7 @@ def blocked_report(db: Session) -> dict:
             "rotatable": bool(node and node.provider and node.provider_server_id),
             # Свитч и стратегия — чтобы в «Диагностике» было видно, тронет ли
             # движок эту ноду и каким способом.
-            "auto_rotation": policy.is_enabled(db, address),
+            "auto_rotation": policy.is_enabled(db, address, node),
             "strategy": (policy.strategy_for_address(db, address, node.provider)
                          if node and node.provider else ""),
         })
@@ -610,8 +960,8 @@ def _record_block(db: Session, address: str, fails: int, detail: str,
     )
 
 
-async def handle_blocks(db: Session, settings: dict) -> dict:
-    """Серия провалов IP → уведомление, а в авторежиме — смена IP.
+async def _handle_blocks(db: Session, settings: dict) -> dict:
+    """Серия провалов IP → уведомление, а в авторежиме — полный цикл замены.
 
     Решение принимают два триггера: туннель из панели (чекер) и контуры РФ
     (Москва/СПб). Порядок проверок перед ротацией важен:
@@ -619,7 +969,13 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
       1. свитч ноды — выключенную ноду движок не трогает;
       2. контрольный замер — если эталон из тех же узлов РФ тоже не отвечает,
          глушат сеть (белые списки), а не IP, и менять адрес бессмысленно;
-      3. подтверждение из РФ — провал туннеля без него ждёт оператора.
+      3. подтверждение из РФ — провал туннеля без него ждёт оператора;
+      4. лимит одновременных замен и cooldown сервера — страховки авторежима.
+
+    Дальше запускается ТОТ ЖЕ пайп, что у кнопки «Заменить» (`replace.start`):
+    удаление → заказ → ожидание машины → установка ноды → Marzban → DNS.
+    Пайпы не ждут друг друга: блокировки одной группы локаций ротируются
+    параллельно (до `replace_parallel_limit`), а шаги видны в UI.
 
     Каждое решение (включая пропуск) пишется в статистику авторотации.
     """
@@ -627,6 +983,7 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
 
     threshold = settings_store.get_int(db, "ping_fail_threshold", 3)
     rf_threshold = settings_store.get_int(db, "rf_probe_block_threshold", 2)
+    rf_min_nodes = max(1, settings_store.get_int(db, "rf_probe_min_nodes", 2))
     rf_on = settings_store.get_bool(db, "rf_probe_enabled")
     failing = failing_addresses(db, threshold)
     rf_failing = rfprobe.failing_series(db, rf_threshold) if rf_on else {}
@@ -634,9 +991,9 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
         return {"blocked": 0, "rotated": [], "alerted": [], "skipped": []}
 
     auto = settings_store.get_bool(db, "rotation_auto")
-    require_rf = settings_store.get_bool(db, "rotation_require_rf")
     already = _recent_alerts(db)
     rotated: list[dict] = []
+    rotated_servers: set[str] = set()
     alerted: list[str] = []
     skipped: list[dict] = []
     blackout_hits: list[str] = []
@@ -658,10 +1015,17 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
         seen = address in already
 
         node = _node_for_ip(db, address)
-        if not (node and node.provider and node.provider_server_id) and not seen:
+        if node is None:
+            # Адрес прогона — обычно домен подписки (`nl1.bastrvpn.site`), а в
+            # «Автоноде» нода хранится по IP: без резолва движок не находил
+            # машину и писал «менять IP нечем», хотя сервер есть у хостера.
+            node = _node_for_ip(db, policy.resolve_host(address))
+        if not (node and node.provider and node.provider_server_id):
             # Первый раз видим этот IP выпавшим — пробуем опознать сервер у хостера
             # (ноды, развёрнутые до появления «Автоноды», в базе отсутствуют).
-            node = await resolve_node_by_ip(db, settings, address) or node
+            # Именно IP, иначе перебор провайдеров сравнивал бы домен с их IP.
+            lookup = (node.ip if node and node.ip else policy.resolve_host(address)) or address
+            node = await resolve_node_by_ip(db, settings, lookup) or node
 
         if not (node and node.provider and node.provider_server_id):
             skipped.append({"address": address,
@@ -685,8 +1049,35 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
                     trigger=trigger, detail=detail, verdict=verdict,
                     canary=canary_name, fails=fails, rf_fails=rf_fails)
 
+        # Один сервер = несколько адресов: домен подписки (`de1.bastrvpn.site`) и
+        # его IP в целях авторотации. Без защёлки прогон по четырём адресам
+        # пересоздавал машину дважды: второй заход уже после удаления падал с
+        # «сервер уже удалён — пересоздавать нечего» и слал ложное «Ротация не
+        # выполнена» (прод 10.12, de1/pl1). Второй адрес того же сервера в этом
+        # прогоне только фиксируем в статистике.
+        server_key = f"{node.provider}:{node.provider_server_id}"
+        if server_key in rotated_servers:
+            skipped.append({"address": address,
+                            "reason": "сервер уже ротирован в этом прогоне"})
+            policy.record(db, status="skipped", reason="same_server", **base)
+            continue
+        rotated_servers.add(server_key)
+
+        # 0. Ноды уже нет в Marzban: клиентов на ней нет, менять ей адрес
+        # бессмысленно — только деньги на пересоздание. Без этого фильтра
+        # движок каждые 10 минут «ротировал» мёртвую ноду и упирался в лимит
+        # провайдера (на проде — Aeza, 5 сервисов: `Service limit exceeded`).
+        if (node.status or "") == "removed":
+            skipped.append({"address": address,
+                            "reason": "нода удалена из Marzban — ротация не нужна"})
+            policy.record(db, status="skipped", reason="orphan", **base)
+            continue
+
         # 1. Свитч ноды: снятую с авторотации машину движок не трогает.
-        if not policy.is_enabled(db, address):
+        # Проверяем по всем именам ноды (домен, IP, имя у провайдера): свитч,
+        # снятый на домене, обязан выключать и ротацию по IP — иначе движок
+        # удаляет машину, хотя в UI нода «выключена».
+        if not policy.is_enabled(db, address, node):
             skipped.append({"address": address, "reason": "нода снята с авторотации"})
             policy.record(db, status="skipped", reason="auto_off", **base)
             if not seen:
@@ -714,11 +1105,31 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
             policy.record(db, status="skipped", reason="local_blackout", **base)
             continue
 
-        # 3. Ротация по провалу туннеля требует подтверждения из РФ: иначе
-        # белые списки в Москве/СПб выглядели бы как мёртвая нода.
-        if (require_rf and rf_on and trigger == "checker" and not rf
-                and verdict not in {"down", "suspected_block", "local_blackout"}):
-            skipped.append({"address": address, "reason": "нет подтверждения из РФ"})
+        # 3. Ротация разрешена только при подтверждении из РФ по ТЕКУЩЕМУ IP.
+        # Прод 10.12: после ручной смены адреса de1 движок удалил только что
+        # купленную машину — серия провалов относилась к прежнему IP, а новая
+        # машина ещё не была развёрнута. Без свежего красного замера узлов РФ
+        # покупки быть не должно: нет уверенности — нет ротации.
+        if not rf_on:
+            skipped.append({"address": address,
+                            "reason": "детекция РФ выключена — блокировку не подтвердить"})
+            policy.record(db, status="skipped", reason="rf_disabled", **base)
+            if not seen:
+                alerted.append(address)
+                notifications.record_safe(
+                    kind="block", severity="warn",
+                    title=f"Ротация на паузе: {address}",
+                    body="\n".join([
+                        "Детекция РФ выключена, поэтому подтвердить блокировку IP нечем.",
+                        "Включите «Детекция РФ» или меняйте IP вручную кнопкой «Заменить».",
+                    ]),
+                    details={"reason": "rf_disabled", "fails": fails},
+                    address=address, provider=node.provider,
+                    provider_server_id=str(node.provider_server_id),
+                )
+            continue
+        if not rf:
+            skipped.append({"address": address, "reason": "нет свежей красной серии из РФ"})
             policy.record(db, status="skipped", reason="rf_unconfirmed", **base)
             if not seen:
                 alerted.append(address)
@@ -726,16 +1137,38 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
                     kind="block", severity="warn",
                     title=f"Ротация на паузе: {address}",
                     body="\n".join([
-                        f"{fails} прогонов туннеля без ответа, но контуры РФ "
-                        "блокировку не подтвердили — ждём следующий замер.",
-                        "Порог РФ: «Настройки → Детекция РФ → Провалов подряд до ротации».",
-                        "Ротировать вручную можно кнопкой «Заменить» в «IP-чекере».",
+                        f"{fails} прогонов туннеля без ответа, но замеры РФ блокировку "
+                        "не подтвердили — ждём следующий замер.",
+                        "Нужна свежая серия провалов по текущему IP "
+                        "(«Настройки → Детекция РФ»).",
                     ]),
                     details={"reason": "rf_unconfirmed", "fails": fails,
                              "verdict": verdict, "canary": canary},
                     address=address, provider=node.provider,
                     provider_server_id=str(node.provider_server_id),
                 )
+            continue
+        if verdict and verdict not in {"down", "suspected_block"}:
+            skipped.append({"address": address,
+                            "reason": f"из РФ вердикт «{verdict}» — блокировка не подтверждена"})
+            policy.record(db, status="skipped", reason="rf_not_confirmed", **base)
+            continue
+        rf_ip = str(rf.get("ip") or "").strip()
+        if rf_ip and node.ip and rf_ip != str(node.ip).strip():
+            skipped.append({"address": address,
+                            "reason": f"замер был по прежнему IP {rf_ip} — нужен новый"})
+            policy.record(db, status="skipped", reason="stale_probe", **base)
+            continue
+        probes_total = int(rf.get("probes_total") or 0)
+        if probes_total and probes_total < rf_min_nodes:
+            skipped.append({"address": address,
+                            "reason": f"в замере {probes_total} узл. РФ (нужно {rf_min_nodes})"})
+            policy.record(db, status="skipped", reason="rf_no_data", **base)
+            continue
+        if (node.status or "") in {"deploying", "error"}:
+            skipped.append({"address": address,
+                            "reason": "нода не развёрнута — ротация отложена до запуска"})
+            policy.record(db, status="skipped", reason="not_deployed", **base)
             continue
 
         if not auto:
@@ -752,48 +1185,66 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
                 )
             continue
 
-        started = time.time()
+        # Авто-ротация идёт ТЕМ ЖЕ пайпом, что кнопка «Заменить»: удаление →
+        # заказ → ожидание новой машины → установка ноды (SSH + marzban-node) →
+        # подключение к Marzban → замена A-записи в Cloudflare → проверка
+        # туннеля. Раньше здесь вызывался `rotation.execute`: он не ждал новую
+        # машину, не ставил ноду и не перевязывал Marzban/DNS, поэтому после
+        # «успешной» авто-ротации нода оставалась мёртвой (прод 10.12:
+        # de4/fr4/uk1 — машины куплены, ноды не подняты). Шаги пайпа видны в
+        # UI так же, как у ручной замены.
+        from . import replace as replace_svc  # локально: replace импортирует нас
+
+        busy = replace_svc.running(address)
+        if busy is not None:
+            skipped.append({"address": address,
+                            "reason": f"замена уже идёт (шаг: {busy.step or 'старт'})"})
+            policy.record(db, status="skipped", reason="already_running", **base)
+            continue
+
+        # Лимит «Замен одновременно» общий для кнопки и авторежима: без него
+        # пачка блокировок поднимала бы сразу десяток заказов у провайдера.
+        limit = settings_store.get_int(db, "replace_parallel_limit", 3)
+        if limit > 0:
+            active = replace_svc.running_count()
+            if active >= limit:
+                skipped.append({"address": address,
+                                "reason": f"лимит параллельных замен: {active}/{limit}"})
+                policy.record(db, status="skipped", reason="parallel_limit", **base)
+                continue
+
+        # Cooldown сервера — единственный тормоз авторежима (ручную замену он не
+        # блокирует, см. `_guard(manual=True)`).
         try:
-            result = await execute(node.provider, node.provider_server_id, db, settings,
-                                   base["strategy"])
-            mark_verdict(db, address, "blocked_by_rkn",
-                         f"авторотация: {fails or rf_fails} провалов")
-            rotated.append({"address": address, **result})
-            policy.record(
-                db,
-                status="rotated",
-                reason="rf_block" if trigger == "rf" else "checker_fails",
-                duration_ms=int((time.time() - started) * 1000), **base)
+            _guard(db, settings, node.provider, str(node.provider_server_id))
         except ProviderError as exc:
-            skipped.append({"address": address, "reason": str(exc)})
-            policy.record(db, status="error", reason="guard",
-                          duration_ms=int((time.time() - started) * 1000),
+            skipped.append({"address": address, "reason": str(exc)[:200]})
+            policy.record(db, status="skipped", reason="cooldown",
                           **{**base, "detail": str(exc)})
-            if not seen:
-                alerted.append(address)
-                _record(db, severity="err",
-                        title=f"Ротация не выполнена: {address}",
-                        body=f"{fails or rf_fails} провалов подряд · {exc}",
-                        address=address, provider=node.provider,
-                        server_id=str(node.provider_server_id),
-                        extra={"fails": fails, "detail": detail})
-                await telegram.notify(
-                    settings, f"⚠️ <b>Ротация не выполнена</b>\n{address}\n{exc}"
-                )
-        except Exception as exc:  # noqa: BLE001
-            log.exception("ротация %s не удалась", address)
-            skipped.append({"address": address, "reason": f"{type(exc).__name__}: {exc}"})
-            policy.record(db, status="error", reason="error",
-                          duration_ms=int((time.time() - started) * 1000),
-                          **{**base, "detail": f"{type(exc).__name__}: {exc}"})
-            if not seen:
-                alerted.append(address)
-                _record(db, severity="err",
-                        title=f"Ротация упала: {address}",
-                        body=f"{type(exc).__name__}: {exc}",
-                        address=address, provider=node.provider,
-                        server_id=str(node.provider_server_id),
-                        extra={"fails": fails, "detail": detail})
+            continue
+
+        job = replace_svc.start(
+            address,
+            strategy=base["strategy"],
+            reason={"source": "auto", "trigger": trigger,
+                    "fails": fails, "rf_fails": rf_fails,
+                    "verdict": verdict, "detail": detail,
+                    "canary": canary_name, "probes": probes_total,
+                    "provider": node.provider,
+                    "provider_server_id": str(node.provider_server_id)},
+        )
+        mark_verdict(db, address, "blocked_by_rkn",
+                     f"авторотация: {fails or rf_fails} провалов")
+        # В статистику итог пишет сам пайп (`replace._close_rotation_log`), когда
+        # закончит: статус «rotated» на старте был бы ложью, если заказ упадёт.
+        rotated.append({"address": address, "job": job.id,
+                        "strategy": base["strategy"],
+                        "provider": node.provider,
+                        "provider_server_id": str(node.provider_server_id),
+                        "status": "started"})
+        log.info("авто-ротация: пайп %s для %s (%s #%s), активных замен %s/%s",
+                 job.id[:8], address, node.provider, node.provider_server_id,
+                 replace_svc.running_count(), limit or "без лимита")
 
     # Белые списки — одно сводное событие на прогон: иначе при глушении сети
     # в ленте появляется по строке на каждый адрес.
@@ -825,4 +1276,27 @@ async def handle_blocks(db: Session, settings: dict) -> dict:
     return {"blocked": len(set(failing) | set(rf_failing)), "rotated": rotated,
             "alerted": alerted, "skipped": skipped,
             "canary": canary, "blackout": blackout_hits}
+
+
+# Разбор блокировок теперь запускают два планировщика: обычные проверки
+# (каждые 10 минут) и детекция РФ (каждые 20, сразу после замера). Без защёлки
+# они накладывались бы друг на друга и могли дважды дёрнуть один и тот же
+# сервер: ротация Aeza идёт до 10 минут, второй прогон увидел бы тот же
+# «выпавший» адрес и заказал ещё один сервер.
+_BLOCK_LOCK = asyncio.Lock()
+
+
+async def handle_blocks(db: Session, settings: dict) -> dict:
+    """Публичная точка входа: один разбор блокировок за раз.
+
+    Параллельный вызов не ждёт в очереди (иначе тик проверок зависнет на время
+    чужой ротации), а сразу возвращает пустой результат — следующий прогон
+    всё равно увидит актуальные серии.
+    """
+    if _BLOCK_LOCK.locked():
+        log.info("разбор блокировок уже идёт — второй прогон пропущен")
+        return {"blocked": 0, "rotated": [], "alerted": [], "skipped": [],
+                "canary": None, "blackout": [], "busy": True}
+    async with _BLOCK_LOCK:
+        return await _handle_blocks(db, settings)
 

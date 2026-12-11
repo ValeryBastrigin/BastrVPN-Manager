@@ -22,6 +22,38 @@ const TITLES: Record<Page, string> = {
   settings: "Настройки",
 };
 
+const PAGES: Page[] = ["autonode", "checker", "notifications", "settings"];
+const PAGE_KEY = "bastrvpn.page";
+
+// Раздел хранится в адресной строке (`#checker`), а не только в состоянии:
+// раньше F5 или перезагрузка телефона всегда выбрасывали на «Автоноду», даже
+// если человек стоял на IP-чекере. Заодно раздел можно открыть ссылкой.
+// localStorage — подстраховка для вебвью, которые теряют хэш при перезапуске.
+function hashPage(): Page | "" {
+  const raw = window.location.hash.replace(/^#\/?/, "").trim();
+  return (PAGES as string[]).includes(raw) ? (raw as Page) : "";
+}
+
+function pageFromHash(): Page {
+  const fromHash = hashPage();
+  if (fromHash) return fromHash;
+  try {
+    const saved = localStorage.getItem(PAGE_KEY) || "";
+    if ((PAGES as string[]).includes(saved)) return saved as Page;
+  } catch {
+    // приватный режим или запрет хранилища — работаем без него
+  }
+  return "autonode";
+}
+
+function rememberPage(page: Page) {
+  try {
+    localStorage.setItem(PAGE_KEY, page);
+  } catch {
+    // см. pageFromHash: без хранилища навигация всё равно работает
+  }
+}
+
 const ICON_PROPS: SVGProps<SVGSVGElement> = {
   width: 21,
   height: 21,
@@ -77,8 +109,11 @@ function NavIcon({ name }: { name: Page }) {
 export default function App() {
   const [user, setUser] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
-  const [page, setPage] = useState<Page>("autonode");
+  const [page, setPage] = useState<Page>(pageFromHash);
   const [unread, setUnread] = useState(0);
+  // Сколько замен идёт прямо сейчас (кнопка или авто-ротация). Нужно, чтобы
+  // старт пайпа был виден с любой страницы, а не только в чекере.
+  const [running, setRunning] = useState(0);
 
   useEffect(() => {
     api
@@ -108,12 +143,57 @@ export default function App() {
     };
   }, [user, page]);
 
+  // Бейдж «идущих замен»: авто-ротация стартует на сервере сама, поэтому
+  // счётчик обновляем и на других страницах — оператор должен заметить старт.
+  useEffect(() => {
+    if (!user) return;
+    let alive = true;
+    const load = () => {
+      api.replaceJobs()
+        .then(({ jobs }) => {
+          if (!alive) return;
+          setRunning(jobs.filter((job) => job.status === "running"
+            || job.status === "pending" || job.status === "interrupted").length);
+        })
+        .catch(() => undefined);
+    };
+    load();
+    const timer = window.setInterval(load, 10000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [user, page]);
+
   // Меню больше нет — навигация в нижней панели. Esc-обработчик и блокировка
-  // скролла были нужны шторке, поэтому эффект удалён вместе с ней.
+  // скролла были нужны шторке, поэтому эффект удалён вместе со шторкой.
   function go(next: Page) {
     setPage(next);
+    rememberPage(next);
     window.scrollTo({ top: 0, behavior: "auto" });
   }
+
+  // Кнопки «назад/вперёд» и ручная правка хэша тоже переключают раздел.
+  useEffect(() => {
+    const onHash = () => {
+      const next = pageFromHash();
+      rememberPage(next);
+      setPage(next);
+      if (hashPage() !== next) {
+        window.history.replaceState(null, "", `#${next}`);
+      }
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  // Адресная строка всегда отражает открытый раздел — даже если он восстановлен
+  // из localStorage или сброшен при выходе. Ссылку можно скопировать целиком.
+  useEffect(() => {
+    if (hashPage() !== page) {
+      window.history.replaceState(null, "", `#${page}`);
+    }
+  }, [page]);
 
   async function logout() {
     try {
@@ -121,6 +201,8 @@ export default function App() {
     } finally {
       setUser(null);
       setPage("autonode");
+      rememberPage("autonode");
+      window.history.replaceState(null, "", "#autonode");
       setUnread(0);
     }
   }
@@ -164,7 +246,9 @@ export default function App() {
               aria-label={
                 item.id === "notifications" && unread > 0
                   ? `${item.label}, непрочитанных: ${unread}`
-                  : item.label
+                  : item.id === "checker" && running > 0
+                    ? `${item.label}, идущих замен: ${running}`
+                    : item.label
               }
             >
               <span className="tab-icon">
@@ -172,6 +256,14 @@ export default function App() {
                 {item.id === "notifications" && unread > 0 && (
                   <span className="tab-badge" aria-hidden="true">
                     {unread > 99 ? "99+" : unread}
+                  </span>
+                )}
+                {/* Авто-ротация может стартовать, пока открыт другой раздел:
+                    счётчик виден с любой страницы и ведёт в панель шагов. */}
+                {item.id === "checker" && running > 0 && (
+                  <span className="tab-badge" aria-hidden="true"
+                    title={`Идущих замен: ${running}`}>
+                    {running > 9 ? "9+" : running}
                   </span>
                 )}
               </span>

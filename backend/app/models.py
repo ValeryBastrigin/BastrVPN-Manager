@@ -68,6 +68,10 @@ class ProbeResult(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     batch_id: str = ""
     address: str = ""
+    # Какой IP реально проверяли на момент замера. Без этого провалы старого
+    # адреса засчитывались новому серверу: после смены IP движок видел «серию
+    # блокировки» там, где новый адрес ещё вообще не проверяли.
+    ip: str = ""
     port: int = 443
     kind: str = "tcp"  # tcp | http
     source: str = ""  # globalping | check-host

@@ -64,7 +64,8 @@ function buildStages(steps: ReplaceStep[], job: ReplaceJob | null): Stage[] {
     }
   }
 
-  const live = !job || job.status === "pending" || job.status === "running";
+  const live = !job || job.status === "pending" || job.status === "running"
+    || job.status === "interrupted";
   const stages: Stage[] = [];
   let extra = 0;
   const drain = (limit: number) => {
@@ -141,6 +142,9 @@ type Props = {
   onSelect?: (address: string) => void;
   onHide: () => void;
   onRetry?: () => void;
+  // «Снять»: завершённую задачу убрать из журнала, идущую — отменить.
+  onDrop?: () => void;
+  dropBusy?: boolean;
 };
 
 // Вкладка — это адрес ноды; длинный домен в узкой карточке не помещается.
@@ -149,15 +153,16 @@ function tabLabel(address: string): string {
 }
 
 export default function ReplacePanel({ address, host, job, steps, log, tabs, onSelect,
-                                      onHide, onRetry }: Props) {
+                                      onHide, onRetry, onDrop, dropBusy }: Props) {
   const stages = useMemo(() => buildStages(steps, job), [steps, job]);
   const done = stages.filter((stage) => stage.state === "done").length;
   const percent = stages.length ? Math.round((done / stages.length) * 100) : 0;
   const state = !job || job.status === "pending" || job.status === "running"
-    ? "running" : job.status;
+    || job.status === "interrupted" ? "running" : job.status;
   const label = !job ? "запускаю…"
     : job.status === "pending" ? "в очереди"
     : job.status === "running" ? `идёт${job.step ? ` · ${job.step}` : ""}`
+    : job.status === "interrupted" ? "продолжаю после рестарта панели…"
     : job.status === "done" ? "готово" : "остановлено";
   const [copied, setCopied] = useState(false);
 
@@ -186,7 +191,12 @@ export default function ReplacePanel({ address, host, job, steps, log, tabs, onS
     <div className={`card pipe-card ${state}`}>
       <div className="card-head">
         <h2 style={{ margin: 0 }}>
-          {job?.strategy === "recreate" ? "Пересоздание машины" : "Замена IP"} ·{" "}
+          {job?.reason?.source === "auto"
+            ? (job?.strategy === "recreate"
+              ? "Авторотация · пересоздание"
+              : "Авторотация · смена IP")
+            : (job?.strategy === "recreate" ? "Пересоздание машины" : "Замена IP")}
+          {" · "}
           <span className="mono">{address}</span>
         </h2>
         <span className={`pipe-state ${state}`}>
@@ -235,6 +245,15 @@ export default function ReplacePanel({ address, host, job, steps, log, tabs, onS
       </div>
       <div className="pipe-meta">
         <span className="muted small">{done} из {stages.length} этапов · {percent}%</span>
+        {job?.reason?.source === "auto" && (
+          <span className="badge info"
+            title="Запущено детекцией блокировки: свитч ноды включён, цикл полный — до установки ноды и записи в Cloudflare">
+            авто
+          </span>
+        )}
+        {job?.reason?.source === "manual" && (
+          <span className="badge" title="Запущено кнопкой «Заменить»">по кнопке</span>
+        )}
         {job?.dry_run && <span className="badge info">пробный прогон</span>}
         {job && job.new_ip && job.new_ip !== job.old_ip && (
           <span className="mono small">
@@ -292,6 +311,14 @@ export default function ReplacePanel({ address, host, job, steps, log, tabs, onS
 
       <div className="row" style={{ marginTop: 12 }}>
         <button className="btn ghost sm" onClick={onHide}>Скрыть</button>
+        {onDrop && (
+          <button className="btn ghost sm" onClick={onDrop} disabled={dropBusy}
+            title={state === "running"
+              ? "Остановить замену перед следующим необратимым шагом"
+              : "Убрать задачу из журнала — карточка больше не вернётся"}>
+            {dropBusy ? "снимаю…" : state === "running" ? "Отменить" : "Снять"}
+          </button>
+        )}
         {job?.status === "error" && onRetry && (
           <button className="btn sm" onClick={onRetry}>Повторить</button>
         )}

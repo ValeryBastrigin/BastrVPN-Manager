@@ -321,8 +321,6 @@ th {
 }
 tbody tr { transition: background .14s ease; }
 tbody tr:hover { background: rgba(91, 140, 255, .055); }
-tbody tr.row-off td { opacity: .5; }
-tbody tr.row-off:hover td { opacity: .7; }
 tr:last-child td { border-bottom: none; }
 
 /* ---------- Десктоп: таблица не «разваливается» ---------- */
@@ -356,6 +354,34 @@ tr:last-child td { border-bottom: none; }
 .rf-cell { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 3px; }
 .rf-city { line-height: 1.2; max-width: 150px; overflow: hidden;
            text-overflow: ellipsis; white-space: nowrap; }
+/* Источник замера РФ («TLS · check-host») рядом с бейджем: без него «2/2» и
+   «2/5» выглядят как противоречие, хотя это разные замеры одного адреса. */
+.rf-source { white-space: nowrap; max-width: 132px; overflow: hidden;
+             text-overflow: ellipsis; font-size: 11px; }
+
+/* Детали РФ в развёрнутой карточке ноды: подсказка бейджа (title) на телефоне
+   не открывается, поэтому вердикт, оба замера и арбитраж NeuroCat выводятся
+   текстом — с переносами, без ellipsis. */
+.rf-details { display: flex; flex-direction: column; gap: 8px; }
+.rf-verdict { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.rf-row {
+  display: flex; flex-direction: column; gap: 3px;
+  padding: 7px 9px; border-radius: 10px;
+  border: 1px solid var(--line-soft); background: rgba(10, 15, 23, .55);
+}
+.rf-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.rf-row-kind {
+  font-size: 10.5px; letter-spacing: .6px; text-transform: uppercase;
+  color: var(--muted);
+}
+.rf-row-text { font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
+/* Бейдж РФ в мобильной карточке — кнопка: тап разворачивает детали замера. */
+.badge-hit {
+  font-family: inherit; font-size: inherit; letter-spacing: inherit;
+  line-height: inherit; cursor: pointer;
+}
+.badge-hit:hover { filter: brightness(1.18); }
+.badge-hit:active { transform: translateY(1px); }
 
 /* Серверы провайдера в карточке ротации: строки вместо таблицы — в узкой
    колонке (1/3 ширины) четыре колонки не влезали и обрезали IP и кнопку. */
@@ -741,7 +767,6 @@ tr:last-child td { border-bottom: none; }
   transition: border-color .18s ease, opacity .18s ease;
 }
 .node-card.open { border-color: #2d4466; }
-.node-card.off { opacity: .55; }
 .node-main {
   display: flex; align-items: center; gap: 8px;
   padding: 10px 12px; min-height: 52px;

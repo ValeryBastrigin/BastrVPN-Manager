@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import socket
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -42,7 +44,6 @@ def providers(db: Session = Depends(get_session)) -> dict:
         "providers": describe(settings),
         "strategy": settings.get("rotation_strategy", "auto"),
         "auto": settings_store.get_bool(db, "rotation_auto"),
-        "daily_limit": settings_store.get_int(db, "rotation_daily_limit", 3),
     }
 
 
@@ -68,17 +69,28 @@ def targets(db: Session = Depends(get_session)) -> dict:
 
 @router.post("/targets")
 def set_target(payload: TargetIn, db: Session = Depends(get_session)) -> dict:
-    """Переключить ноду: выключенную авторотация не трогает.
+    """Снять ноду с авторотации или вернуть её: машина при этом работает.
 
     Событие пишется в ленту «Уведомления»: переключение — это изменение
     политики, о нём надо знать при разборе инцидента.
     """
+    # Свитч в UI — это домен, а движок приходит по IP: связываем их резолвом,
+    # иначе снятие с авторотации не находило ноду и не блокировало ротацию.
+    node_ip = ""
+    address = (payload.address or "").strip()
+    if address and not re.fullmatch(r"[0-9.]+", address):
+        try:
+            node_ip = socket.gethostbyname(address)
+        except OSError:
+            node_ip = ""
     try:
-        row = policy.set_enabled(db, payload.address, payload.auto_rotation,
-                                 payload.strategy)
+        row = policy.set_enabled(db, address, payload.auto_rotation,
+                                 payload.strategy, node_ip=node_ip)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    node = db.exec(select(ServerNode).where(ServerNode.ip == payload.address)).first()
+    node = db.exec(select(ServerNode).where(ServerNode.ip == address)).first()
+    if node is None and node_ip:
+        node = db.exec(select(ServerNode).where(ServerNode.ip == node_ip)).first()
     state = "включена" if payload.auto_rotation else "снята"
     notifications.record(
         db, kind="info", severity="ok" if payload.auto_rotation else "warn",
@@ -177,7 +189,8 @@ async def plan(payload: ExecuteIn, db: Session = Depends(get_session)) -> dict:
         # поэтому «замена» = удалить машину и заказать такую же новую.
         "replace_strategy": preferred,
         "steps": [
-            f"проверка лимитов ({settings_store.get_int(db, 'rotation_daily_limit', 3)}/сутки)",
+            f"cooldown сервера ({settings_store.get_int(db, 'rotation_cooldown_hours', 6)} ч) — "
+            "ручную замену не блокирует",
             "смена IP у сервера" if strategy == "change_ip" else "удаление сервера + заказ нового",
             "обновление адреса ноды в Marzban" if strategy == "change_ip"
             else "дальше — модуль «Автонода» для развёртывания",
@@ -196,7 +209,8 @@ async def execute(payload: ExecuteIn, db: Session = Depends(get_session)) -> dic
         )
     try:
         return await rotation_service.execute(
-            payload.provider, payload.server_id, db, settings, payload.strategy
+            payload.provider, payload.server_id, db, settings, payload.strategy,
+            manual=True,
         )
     except ProviderError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -312,6 +326,24 @@ def replace_jobs() -> dict:
     jobs = sorted(replace_service.JOBS.values(),
                   key=lambda job: job.started_at, reverse=True)[:20]
     return {"jobs": [job.as_dict() for job in jobs]}
+
+
+@router.delete("/replace/{job_id}")
+def drop_replace(job_id: str) -> dict:
+    """Снять задачу: идущую — отменить, завершённую — убрать из журнала.
+
+    «Скрыть» в UI прячет карточку только в браузере: после перезагрузки страницы
+    задача возвращалась из журнала и висела снова. Здесь она убирается по-
+    настоящему — из памяти и с диска.
+    """
+    job = replace_service.JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Задача не найдена")
+    if job.status in {"pending", "running"}:
+        replace_service.cancel(job_id)
+        return {"job": job.as_dict(), "cancelled": True}
+    replace_service.dismiss(job_id)
+    return {"removed": True}
 
 
 @router.get("/replace/{job_id}")

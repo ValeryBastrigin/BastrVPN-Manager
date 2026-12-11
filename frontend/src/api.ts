@@ -116,7 +116,7 @@ export const api = {
   notificationsClear: () =>
     request<{ deleted: number }>("/api/notifications", { method: "DELETE" }),
 
-  providers: () => request<{ providers: any[]; strategy: string; auto: boolean; daily_limit: number }>(
+  providers: () => request<{ providers: any[]; strategy: string; auto: boolean }>(
     "/api/rotation/providers"
   ),
   providerServers: (key: string) => request<{ servers: any[] }>(`/api/rotation/providers/${key}/servers`),
@@ -186,6 +186,12 @@ export const api = {
   replaceJob: (jobId: string) =>
     request<{ job: ReplaceJob; log: string[] }>(`/api/rotation/replace/${jobId}`),
   replaceJobs: () => request<{ jobs: ReplaceJob[] }>("/api/rotation/replace/jobs"),
+  // «Снять»: идущую задачу — отменить, завершённую — убрать из журнала
+  // (иначе карточка возвращается после перезагрузки страницы).
+  replaceDrop: (jobId: string) =>
+    request<{ removed?: boolean; cancelled?: boolean; job?: ReplaceJob }>(
+      `/api/rotation/replace/${jobId}`, { method: "DELETE" }
+    ),
 };
 
 // Детекция РФ: один замер (тип × источник). 406 от Reality-fallback — это
@@ -226,15 +232,13 @@ export type ReplaceStep = {
   at: string;
 };
 
-// Ответ GET /api/rotation/limits — те же правила, что проверяет backend перед
-// сменой IP. servers ключуется как "<provider>:<provider_server_id>".
+// Ответ GET /api/rotation/limits — состояние cooldown'а **авто**-ротации.
+// Ручную кнопку «Заменить» он не блокирует (backend: rotation.execute(manual=True)).
+// servers ключуется как "<provider>:<provider_server_id>".
 export type RotationLimits = {
   now: string;
-  daily_limit: number;
-  used_today: number;
-  // null — лимит отключён (daily_limit = 0), остаток не считается.
-  left_today: number | null;
-  exhausted: boolean;
+  // true — ручная замена разрешена при любом cooldown.
+  manual_allowed?: boolean;
   cooldown_hours: number;
   servers: Record<string, {
     provider: string;
@@ -256,7 +260,6 @@ export type RotationPolicy = {
   rf_threshold: number;
   require_rf: boolean;
   cooldown_hours: number;
-  daily_limit: number;
 };
 
 // Свитч ноды на авторотации: ключ — адрес из подписки.
@@ -318,7 +321,7 @@ export type ReplaceJob = {
   address: string;
   strategy: string;
   dry_run: boolean;
-  status: "pending" | "running" | "done" | "error";
+  status: "pending" | "running" | "interrupted" | "done" | "error";
   step: string;
   steps: ReplaceStep[];
   old_ip: string;
@@ -326,7 +329,14 @@ export type ReplaceJob = {
   domain: string;
   message: string;
   // Снимок «почему меняли»: провалы подряд, контуры РФ, вердикт детекции.
+  // `source` — "manual" (кнопка) или "auto" (свитч + детекция блокировки).
   reason?: Record<string, any>;
+  // Машинное состояние пайпа: нужно восстановлению после рестарта панели.
+  provider?: string;
+  server_id?: string;
+  phase?: string;
+  attempts?: number;
+  cancelled?: boolean;
   started_at: number;
   finished_at: number | null;
 };

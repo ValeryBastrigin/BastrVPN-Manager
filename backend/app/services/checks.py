@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 import httpx
 from sqlmodel import Session, select
 
 from ..config import config
-from ..models import CheckResult
+from ..models import CheckResult, ProbeResult
 from . import settings_store
 from .subparser import parse_subscription
 from .xray_check import Checker
@@ -26,6 +26,18 @@ def skip_addresses(db: Session) -> set[str]:
     raw = settings_store.get(db, "checks_skip_addresses", SKIP_DEFAULT)
     values = {part.strip() for part in str(raw).replace(";", ",").split(",")}
     return {value for value in values if value}
+
+
+def _flag(settings: dict, key: str, default: bool = False) -> bool:
+    raw = str(settings.get(key, "true" if default else "false")).strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _number(settings: dict, key: str, fallback: int) -> int:
+    try:
+        return int(float(str(settings.get(key) or fallback).replace(",", ".")))
+    except (TypeError, ValueError):
+        return fallback
 
 
 # Подписка может отдаваться через CDN/прокси: просим свежую копию.
@@ -199,6 +211,51 @@ def failing_addresses(db: Session, threshold: int = 3) -> dict[str, dict]:
     return failing
 
 
+async def _probe_suspects(db: Session, settings: dict) -> list[str]:
+    """Догоняющий замер РФ по адресам, где чекер уже видит серию провалов.
+
+    Плановый тик детекции идёт раз в `rf_probe_interval_minutes` (на проде 20
+    минут). Ждать его, когда туннель стабильно падает, — держать ноду в бане
+    лишние 20–40 минут. Поэтому подозрительный адрес меряем сразу: один адрес
+    — это две локации по два сэмпла, а не весь список, квота почти не тратится.
+    """
+    if not _flag(settings, "rf_probe_enabled", False):
+        return []
+    if not _flag(settings, "rf_probe_event_probe", True):
+        return []
+
+    failing = failing_addresses(db, max(1, _number(settings, "ping_fail_threshold", 3)))
+    if not failing:
+        return []
+    cooldown = max(1, _number(settings, "rf_probe_event_cooldown_min", 5))
+    limit = max(1, min(5, _number(settings, "rf_probe_event_max", 3)))
+
+    since = datetime.now(timezone.utc) - timedelta(minutes=cooldown)
+    recent = {row.address for row in db.exec(
+        select(ProbeResult).where(ProbeResult.created_at >= since)).all()}
+
+    from . import rfprobe  # локально: rfprobe тянет адаптеры источников
+
+    probed: list[str] = []
+    for address in failing:
+        if len(probed) >= limit:
+            break
+        if address in recent:
+            continue  # замер был только что — второй раз квоту не тратим
+        try:
+            result = await rfprobe.run(db, address)
+        except Exception:  # noqa: BLE001
+            log.exception("догоняющий замер РФ %s не удался", address)
+            continue
+        if result.get("skipped"):
+            log.info("догоняющий замер РФ %s пропущен: %s", address, result["skipped"])
+            continue
+        probed.append(address)
+    if probed:
+        log.info("догоняющий замер РФ по подозрению чекера: %s", ", ".join(probed))
+    return probed
+
+
 async def run_checks(db: Session, link: str | None = None) -> dict:
     settings = settings_store.get_all(db)
     link = link or settings.get("sub_link", "")
@@ -264,6 +321,14 @@ async def run_checks(db: Session, link: str | None = None) -> dict:
         "mode": mode,
         "results": [row.model_dump() for row in rows],
     }
+
+    # Догоняющий замер РФ: подозрительный адрес проверяем сразу, не ожидая
+    # планового тика (20 минут). Результат попадёт в разбор блокировок ниже,
+    # поэтому подтверждённая блокировка запускает ротацию в этом же прогоне.
+    try:
+        payload["rf_probe"] = await _probe_suspects(db, settings)
+    except Exception:  # noqa: BLE001
+        log.exception("догоняющий замер РФ не удался")
 
     # Реакция на блокировки: серия провалов → уведомление (или ротация, если
     # включён авторежим). Ротация не должна ломать сам прогон проверок.

@@ -100,6 +100,10 @@ class HostesProvider(HostProvider):
     # Почасовую машину нельзя «поменять»: пайп удаляет её (в кабинете, с паролем
     # аккаунта) и заказывает новую с чистым IP — как у Aeza.
     replace_strategy = "recreate"
+    # Заказ возможен без карточки старого сервера: ресурсы берутся из настроек
+    # почасовки (`hostes_hourly_*`), поэтому удалённую машину можно заменить
+    # автоматически, не дожидаясь оператора.
+    order_without_config = True
 
     # Ответ последнего заказа: там `ip` и `rootPassword`, которые нужны деплою.
     _last_order: dict = {}
@@ -566,6 +570,75 @@ class HostesProvider(HostProvider):
             await asyncio.sleep(5)
         return False
 
+    async def server_details(self, server_id: str) -> dict:
+        """Статус сервиса для проверки привязки (кабинет, затем Public API).
+
+        Нужен `rotation.rebind_stale_binding`: если сервис из базы уже
+        пересоздан, кабинет отвечает `404 SERVICE_NOT_FOUND`, и мы отдаём
+        `status=deleted`, чтобы пайп нашёл живую машину по её IP.
+        """
+        if self.cabinet_ready:
+            try:
+                data = await self.cabinet(f"/services/vps/{server_id}")
+            except ProviderError as exc:
+                if "404" not in str(exc):
+                    raise
+            else:
+                service = data.get("service") if isinstance(data.get("service"), dict) else data
+                row = service if isinstance(service, dict) else {}
+                return {"id": str(server_id),
+                        "status": str(row.get("status") or "").lower() or "active",
+                        "raw": data}
+        if not self.public_ready:
+            return {"id": str(server_id), "status": "deleted"}
+        try:
+            data = await self.get_server(server_id)
+        except ProviderError as exc:
+            if "404" not in str(exc):
+                raise
+            return {"id": str(server_id), "status": "deleted"}
+        row = data.get("server") if isinstance(data.get("server"), dict) else data
+        return {"id": str(server_id),
+                "status": str((row or {}).get("status") or "").lower(),
+                "raw": row}
+
+    async def _public_card(self, server_id: str) -> dict | None:
+        """Конфигурация машины из Public API (`GET /servers/{id}`), без JSON заказа.
+
+        Так «пересоздать» работает для сервисов, которые кабинет не отдаёт
+        (месячные машины Public API) — раньше в этом случае панель требовала
+        JSON заказа и пайп останавливался.
+        """
+        if not self.public_ready:
+            return None
+        try:
+            data = await self.get_server(server_id)
+        except ProviderError as exc:
+            if "404" not in str(exc):
+                raise
+            return None
+        row = data.get("server") if isinstance(data.get("server"), dict) else data
+        if not isinstance(row, dict) or not row:
+            return None
+        conf = row.get("configuration") if isinstance(row.get("configuration"), dict) else {}
+        os_row = row.get("os") if isinstance(row.get("os"), dict) else {}
+        loc = row.get("location") if isinstance(row.get("location"), dict) else {}
+        return {
+            "server_id": str(row.get("id") or server_id),
+            "name": str(row.get("name") or ""),
+            "location": str(loc.get("slug") or loc.get("code") or ""),
+            "location_id": str(loc.get("id") or row.get("location_id") or ""),
+            "os": str(os_row.get("name") or row.get("os_name") or ""),
+            "os_id": str(os_row.get("id") or row.get("os_id") or ""),
+            "config_id": str(row.get("configuration_id") or conf.get("id") or ""),
+            "cores": conf.get("cpu") or conf.get("cores"),
+            "ram": conf.get("ram"),
+            "storage": conf.get("disk") or conf.get("storage"),
+            "term": "monthly",
+            "period_months": row.get("period_months"),
+            "price": row.get("price"),
+        }
+
     async def server_config(self, server_id: str) -> dict:
         """Что заказывать вместо удаляемой машины: локация, ОС, ресурсы, часы."""
         if self.cabinet_ready:
@@ -596,7 +669,21 @@ class HostesProvider(HostProvider):
                     "renew_price": service.get("renewPrice"),
                     "monthly_price": service.get("monthlyRenewPrice"),
                 }
-        # запасной путь: конфигурацию взять не удалось — заказываем по JSON
+        # Кабинет такую машину не отдал (пересоздана или заказана через Public
+        # API): берём её карточку оттуда — пайп не должен требовать JSON заказа.
+        card = await self._public_card(server_id)
+        if card:
+            return card
+        # Совсем не нашли сервис: сначала честно говорим про привязку, и только
+        # если оператор задал JSON заказа — заказываем «по шаблону».
+        body = (self.s.get("hostes_order_payload") or "").strip()
+        if not body:
+            raise ProviderError(
+                f"Hostes: сервер #{server_id} не найден ни в кабинете, ни в Public "
+                "API — привязка ноды устарела. Нажмите «Привязать» в «Автоноде» "
+                "(или «Проверить Marzban»), чтобы панель нашла машину по текущему "
+                "IP, и повторите замену"
+            )
         body = self._order_body()
         return {
             "server_id": str(server_id),

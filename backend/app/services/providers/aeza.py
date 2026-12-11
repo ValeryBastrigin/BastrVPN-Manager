@@ -172,10 +172,17 @@ class AezaProvider(HostProvider):
         data = await self.server_details(server_id)
         product = data.get("product") or {}
         params = data.get("parameters") or {}
+        product_id = int(product.get("id") or 0)
+        if not product_id:
+            # Без productId заказ уйдёт пустышкой и упадёт на валидации уже
+            # после удаления машины — пусть ротация отменится раньше.
+            raise ProviderError(
+                f"Aeza: в карточке #{server_id} нет продукта — заказывать нечего"
+            )
         return {
             "server_id": str(data.get("id") or server_id),
             "name": str(data.get("name") or ""),
-            "product_id": int(product.get("id") or 0),
+            "product_id": product_id,
             "product_name": str(product.get("name") or ""),
             "location": str(data.get("locationCode") or ""),
             "term": str(data.get("paymentTerm") or "hour"),

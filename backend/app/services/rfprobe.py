@@ -19,8 +19,11 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
+import math
+import socket
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -363,21 +366,37 @@ async def checkhost(client: httpx.AsyncClient, kind: str, target: str, port: int
 # ── выбор источника и вердикт ────────────────────────────────────────────────
 
 def _merge(answers: list[Answer], kind: str) -> Answer | None:
-    """Склеивает ответы основного и резервного источников в один замер."""
+    """Склеивает ответы основного и резервного источников в один замер.
+
+    Числа берутся у **худшего** источника, а не суммой. «2/2 у Globalping» и
+    «2/5 у check-host» — это два разных набора узлов, сумма «4 из 7» прятала
+    провал резерва за успехом основного: на проде нода с TLS 2/5 показывала
+    зелёное «2/2», потому что в бейдж попадал TCP. Детали обоих источников
+    остаются в `detail`, чтобы было видно, кто именно провалился.
+    """
     if not answers:
         return None
     if len(answers) == 1:
         return answers[0]
-    merged = Answer(kind=kind, source="+".join(answer.source for answer in answers))
-    merged.ok = sum(answer.ok for answer in answers)
-    merged.total = sum(answer.total for answer in answers)
+
+    def share(answer: Answer) -> float:
+        return answer.ok / answer.total if answer.total else -1.0
+
+    worst = min(answers, key=share)
+    merged = Answer(kind=kind, source=worst.source, ok=worst.ok, total=worst.total)
     latencies = [answer.latency_ms for answer in answers if answer.latency_ms is not None]
     merged.latency_ms = round(sum(latencies) / len(latencies), 1) if latencies else None
     merged.locations = ", ".join(dict.fromkeys(
         part.strip() for answer in answers for part in answer.locations.split(",")
         if part.strip()
     ))
-    merged.detail = " | ".join(answer.detail for answer in answers if answer.detail)[:400]
+    parts: list[str] = []
+    for answer in answers:
+        head = f"{answer.ok}/{answer.total}"
+        body = answer.detail or ""
+        parts.append(f"{answer.source}: {body}" if body.startswith(head)
+                     else f"{answer.source}: {head}" + (f" — {body}" if body else ""))
+    merged.detail = " · ".join(parts)[:400]
     return merged
 
 
@@ -427,39 +446,94 @@ async def measure(client: httpx.AsyncClient, kind: str, target: str, port: int,
                                       detail=f"источник недоступен: {exc}"[:300]))
             continue
         answers.append(answer)
-        if answer.status == "ok":
+        # Успех основного источника — это не «хоть один узел ответил», а доля
+        # не ниже кворума: при 2 из 5 резерв обязан подтвердить (или опровергнуть),
+        # иначе частичная фильтрация снова выглядела бы рабочей нодой.
+        if _quorum(int(answer.ok), int(answer.total), _share_setting(settings)):
             break
     real = [answer for answer in answers if answer.status != "unknown"]
     return _merge(real, kind)
 
 
+def _share_setting(settings: dict) -> float:
+    """Доля узлов РФ, достаточная для вердикта «доступно» (0.1…1.0)."""
+    raw = _int(settings, "rf_probe_min_share", 80)
+    return max(0.1, min(1.0, raw / 100.0))
+
+
+def _quorum(ok: int, total: int, min_share: float) -> bool:
+    """Ответила ли достаточная доля узлов, а не один-два из пяти."""
+    if total <= 0 or ok <= 0:
+        return False
+    need = max(1, math.ceil(total * min_share - 1e-9))
+    return ok >= need
+
+
 def decide(tcp: Answer | None, http: Answer | None, port: int,
-           blackout: bool = False) -> tuple[str, str]:
+           blackout: bool = False, min_share: float = 0.8) -> tuple[str, str]:
     """Вердикт по двум замерам: available / suspected_block / down / unknown.
 
     `blackout` — контрольный замер эталона с тех же узлов РФ не прошёл. Тогда
     «нода не отвечает» означает «сеть не пускает», а не «IP умер»: ротация
     такого адреса только сожгла бы деньги.
+
+    `min_share` — какая доля узлов РФ должна ответить, чтобы адрес считался
+    доступным. Раньше хватало одного ответившего узла (`ok > 0`), и нода с
+    результатом «2 из 5» горела зелёной, хотя из России она уже почти не
+    открывалась (check-host показывает это как «RU 4 из 11»). По умолчанию
+    требуется 80 %: 4 из 5 — норма, 3/5 и ниже — `suspected_block`, который
+    дальше проверяет арбитраж NeuroCat.
     """
     if tcp is None and http is None:
         return "unknown", "замеры не выполнены"
     if blackout and tcp is not None and tcp.total and tcp.ok == 0:
         return "local_blackout", ("эталон тоже недоступен из РФ — локальное глушение "
                                   "(белые списки), адрес не при чём")
-    if blackout and tcp is not None and tcp.ok and http is not None and not http.ok:
+    if (blackout and tcp is not None and tcp.ok and http is not None
+            and not _quorum(int(http.ok), int(http.total), min_share)):
         return "local_blackout", ("TCP проходит, эталон и TLS не отвечают — "
                                   "похоже на фильтрацию канала, а не блокировку IP")
     if tcp is not None and tcp.total and tcp.ok == 0:
         return "down", "TCP-порт не отвечает ни с одного узла РФ"
-    if tcp is not None and tcp.ok > 0:
-        if http is None:
-            return "available", "TCP из РФ проходит"
-        if http.ok > 0:
-            return "available", "TCP и TLS/HTTP из РФ проходят"
+    if http is not None and http.total and http.ok == 0 and tcp is not None and tcp.ok:
         return "suspected_block", ("TCP проходит, TLS/HTTP из РФ не отвечает — "
                                    "похоже на блокировку/DPI")
-    if http is not None and http.ok > 0:
-        return "available", "TLS/HTTP из РФ проходит"
+
+    tcp_ok = int(tcp.ok) if tcp is not None else 0
+    tcp_total = int(tcp.total) if tcp is not None else 0
+    http_ok = int(http.ok) if http is not None else 0
+    http_total = int(http.total) if http is not None else 0
+    tcp_pass = _quorum(tcp_ok, tcp_total, min_share)
+    http_pass = _quorum(http_ok, http_total, min_share)
+    if tcp_pass and http_pass:
+        return "available", (f"TCP и TLS/HTTP из РФ проходят "
+                             f"({tcp_ok}/{tcp_total} и {http_ok}/{http_total} узлов)")
+    if tcp_pass and http_total and not http_pass:
+        # Порт открыт (SYN доходит), а TLS/HTTP из РФ — нет: ровно так выглядит
+        # DPI, рвущий рукопожатие. Раньше здесь возвращалось «доступна» по
+        # одному TCP, и нода с TLS 2/5 горела зелёным «2/2», хотя из Москвы и
+        # СПб она уже не открывалась — блокировку видел только тот, кто
+        # развернул подсказку.
+        return "suspected_block", (
+            f"TCP-порт открыт ({tcp_ok}/{tcp_total}), а TLS/HTTP из РФ — "
+            f"только {http_ok}/{http_total} (нужно ≥{round(min_share * 100)}%): "
+            "похоже на блокировку/DPI на TLS — у клиентов в РФ соединение рвётся"
+        )
+    if tcp_pass:
+        return "available", f"TCP из РФ проходит ({tcp_ok}/{tcp_total} узлов)"
+    if http_pass:
+        return "available", f"TLS/HTTP из РФ проходит ({http_ok}/{http_total} узлов)"
+    if tcp_ok or http_ok:
+        parts: list[str] = []
+        if tcp_total:
+            parts.append(f"TCP {tcp_ok}/{tcp_total}")
+        if http_total:
+            parts.append(f"TLS/HTTP {http_ok}/{http_total}")
+        return "suspected_block", (
+            "из РФ доходит только часть узлов (" + ", ".join(parts) +
+            f"; нужно ≥{round(min_share * 100)}%) — региональная фильтрация/DPI, "
+            "нода выглядит живой из панели, но у клиентов в РФ почти не работает"
+        )
     if port not in TLS_PORTS:
         return "unknown", f"порт {port} не TLS — HTTP-замер не проводился"
     return "unknown", "источники не вернули результат"
@@ -577,59 +651,191 @@ async def canary_refresh(db: Session, settings: dict,
     return fresh
 
 
+def _target_ip(address: str) -> str:
+    """Какой IP стоит за адресом прямо сейчас — для сверки с замером."""
+    value = (address or "").strip()
+    if not value:
+        return ""
+    try:
+        ipaddress.ip_address(value)
+        return value
+    except ValueError:
+        pass
+    try:
+        return socket.gethostbyname(value)
+    except OSError:
+        return ""
+
+
+NEUROCAT_BLOCK_MARK = "блокировка подтверждена"
+
+
+def neurocat_blocked(row: ProbeResult) -> bool:
+    """Запись, в которой арбитраж уже подтвердил блокировку.
+
+    `neurocat.arbitrate` пишет такой detail только для блокирующих кодов
+    (BLOCKED_RU_*, GEO_BLOCKED_*, DPI) и для деградации. Это независимое
+    подтверждение двадцатью двумя узлами сервиса, поэтому второй прогон ради
+    порога не нужен: иначе нода висит в бане лишние 20 минут.
+    """
+    detail = row.detail or ""
+    return (detail.startswith("NeuroCat:")
+            and NEUROCAT_BLOCK_MARK in detail
+            and row.verdict in {"suspected_block", "down"})
+
+
 def failing_series(db: Session, threshold: int = 2) -> dict[str, dict]:
     """Адреса, провалившие `threshold` прогонов детекции РФ подряд.
 
     Второй триггер авторотации: туннель из панели может быть живым, а из
-    Москвы/СПб адрес уже не открывается — это блокировка снаружи. Серия важна:
-    одиночный прогон при белых списках даёт ложные срабатывания.
+    Москвы/СПб адрес уже не открывается — это блокировка снаружи.
+
+    Ротация по этой серии разрешена только при **уверенности**, что в блоке
+    именно текущий IP (прод 10.12: после ручной смены адреса de1 движок удалил
+    только что купленную машину). Поэтому серия отдаётся, только если:
+
+      * все замеры серии сделаны по тому же IP, что стоит за адресом сейчас
+        (`ProbeResult.ip`); записи без отметки IP не считаются — это старые
+        данные, они относятся к прежнему адресу;
+      * замеры свежие: последний не старше `rf_probe_confirm_ttl_min` минут;
+      * последний замер — именно «красный» (`down`/`suspected_block`) и провал
+        подтверждён кворумом минимум `rf_probe_min_nodes` узлов РФ;
+      * `local_blackout` (глушат сеть/белые списки) в серию не идёт — ротация
+        там бессмысленна.
+
+    В серии учитываются **оба** замера: TCP-порт может быть открыт, пока DPI
+    рвёт рукопожатие (прод: nl1 — TCP 2/2, TLS 2/5).
     """
     threshold = max(1, int(threshold))
+    settings = settings_store.get_all(db)
+    ttl_min = max(1, _int(settings, "rf_probe_confirm_ttl_min", 45))
+    min_nodes = max(1, _int(settings, "rf_probe_min_nodes", 2))
+    fresh_after = utcnow() - timedelta(minutes=ttl_min)
     rows = db.exec(
         select(ProbeResult).order_by(ProbeResult.id.desc()).limit(max(300, threshold * 200))
     ).all()
     if not rows:
         return {}
 
-    batches: dict[str, list[ProbeResult]] = {}
+    # Группируем по батчам, но серию считаем **по адресу**: догоняющий замер
+    # одного адреса создаёт отдельный батч и иначе вытесняет плановый из окна,
+    # обнуляя серию у остальных (прод 10.12: USA1 «suspected_block» не попал в
+    # серию после точечного замера nl2, хотя два его замера были красными).
+    per_batch: dict[str, dict[str, list[ProbeResult]]] = {}
     for row in rows:
-        if row.batch_id in batches:
-            batches[row.batch_id].append(row)
-        elif len(batches) < threshold:
-            batches[row.batch_id] = [row]
-        else:
-            break
-    if len(batches) < threshold:
+        per_batch.setdefault(row.batch_id, {}).setdefault(row.address, []).append(row)
+
+    chains: dict[str, list[list[ProbeResult]]] = {}
+    for batch in per_batch.values():
+        for address, rows_here in batch.items():
+            chain = chains.setdefault(address, [])
+            if len(chain) >= threshold:
+                continue
+            filtered = [item for item in rows_here if item.kind in {"tcp", "http"}]
+            if not any(item.kind == "tcp" for item in filtered):
+                continue
+            chain.append(filtered)
+
+    confirmed_anywhere = (_bool(settings, "rf_probe_neurocat_confirm", True)
+                          and any(neurocat_blocked(row)
+                                  for batch in per_batch.values()
+                                  for rows_here in batch.values()
+                                  for row in rows_here))
+    if all(len(chain) < threshold for chain in chains.values()) and not confirmed_anywhere:
         return {}
 
-    latest = next(iter(batches.values()))
     failing: dict[str, dict] = {}
     skip = skip_addresses(db)
-    for address in {row.address for row in latest if row.address}:
+    min_share = _share_setting(settings)
+    for address, chain in chains.items():
         if address in skip:
             continue
-        chain: list[ProbeResult] = []
-        for batch in batches.values():
-            row = next((item for item in batch
-                        if item.address == address and item.kind == "tcp"), None)
-            if row is None:
-                chain = []
+        current_ip = _target_ip(address)
+        if not current_ip:
+            continue
+        # Цепочка рвётся на первом батче, который мерил другой IP или устарел:
+        # серия должна быть непрерывной и относиться к текущей машине.
+        cleaned: list[list[ProbeResult]] = []
+        for rows_here in chain:
+            rows_here = [item for item in rows_here if (item.ip or "") == current_ip]
+            if not any(item.kind == "tcp" for item in rows_here):
                 break
-            chain.append(row)
-        if len(chain) < threshold:
+            if any(item.created_at and item.created_at < fresh_after
+                   for item in rows_here):
+                break
+            cleaned.append(rows_here)
+        chain = cleaned
+        if not chain:
             continue
-        verdicts = {row.verdict for row in chain}
-        if verdicts & {"available", "unknown"}:
+        # Подтверждение арбитража закрывает порог: серия из одного замера уже
+        # достаточна, если NeuroCat сказал «блокировка».
+        confirmed = (_bool(settings, "rf_probe_neurocat_confirm", True)
+                     and any(neurocat_blocked(row) for row in chain[0]))
+        if len(chain) < (1 if confirmed else threshold):
             continue
-        if not verdicts & {"down", "suspected_block", "local_blackout"}:
+
+        # Последний замер обязан быть «красным» и подтверждённым кворумом:
+        # «available» или «нет данных» — это не повод покупать машину.
+        # Исключение — вердикт арбитража: он и есть подтверждение блокировки,
+        # даже если наши 2–5 проб прошли (прод 10.12: nl3 «available» 2/2,
+        # а NeuroCat видел блокировку 5/11 узлов РФ).
+        head_rows = chain[0]
+        head_red = [row for row in head_rows
+                    if neurocat_blocked(row)
+                    or (row.verdict in {"down", "suspected_block"}
+                        and int(row.probes_total or 0) >= min_nodes
+                        and not _quorum(int(row.probes_ok or 0),
+                                        int(row.probes_total or 0), min_share))]
+        if not head_red:
             continue
-        head = chain[0]
+
+        bad: list[ProbeResult] = []
+        released = False
+        for rows_here in chain:
+            # Арбитраж сказал «доступно» (все узлы РФ видят адрес) или «порт
+            # закрыт на сервере»: менять IP бессмысленно — серия обрывается.
+            if any((row.detail or "").startswith("NeuroCat:")
+                   and row.verdict in {"available", "unknown"} for row in rows_here):
+                released = True
+                break
+            worst: ProbeResult | None = None
+            for row in rows_here:
+                total = int(row.probes_total or 0)
+                ok = int(row.probes_ok or 0)
+                if row.verdict in {"down", "suspected_block"}:
+                    failed = True
+                elif row.verdict == "local_blackout":
+                    # Глушат сеть/белые списки: ротация не поможет.
+                    failed = False
+                else:
+                    # «available» при частичном проходе — это тот же провал,
+                    # просто записанный старым кодом (или шумным источником).
+                    failed = bool(total) and not _quorum(ok, total, min_share)
+                if not failed:
+                    continue
+                share = ok / total if total else -1.0
+                worst_share = (worst.probes_ok / worst.probes_total
+                               if worst is not None and worst.probes_total else -1.0)
+                if worst is None or share < worst_share:
+                    worst = row
+            if worst is None:
+                break
+            bad.append(worst)
+        if released or len(bad) < (1 if confirmed else threshold):
+            continue
+
+        head = bad[0]
         failing[address] = {
             "address": address,
-            "rf_fails": len(chain),
+            "ip": current_ip,
+            "rf_fails": len(bad),
+            "rf_threshold": threshold,
+            "confirmed_by": "neurocat" if confirmed else "series",
             "verdict": head.verdict or "unknown",
             "detail": head.detail,
             "port": head.port,
+            "probes_ok": int(head.probes_ok or 0),
+            "probes_total": int(head.probes_total or 0),
             "checked_at": head.created_at.isoformat(timespec="seconds")
             if head.created_at else "",
         }
@@ -665,12 +871,23 @@ def targets(db: Session, address: str = "") -> list[dict]:
                 continue
             found.setdefault(row.address, {"address": row.address,
                                            "port": int(row.port or 443)})
+    # Домен из подписки и IP ноды — одна и та же машина: замерять оба значит
+    # платить квотой дважды (прод 10.12: 19 адресов вместо 10 и 76 проб на
+    # прогон вместо 40). IP добавляем только если своего домена у ноды нет.
+    # Резолвим адреса подписки один раз: иначе на каждую ноду уходит свой DNS.
+    resolved: dict[str, str] = {}
+    for address in found:
+        ip = _target_ip(address)
+        if ip:
+            resolved.setdefault(ip, address)
     for node in db.exec(select(ServerNode)).all():
         if not node.ip or node.status == "removed" or node.ip in skip:
             continue
         # Только ноды, реально подключённые к Marzban: IP старых машин в замерах
         # не нужны — они всегда «down» и зря тратят квоту источников.
         if node.status != "connected" or node.marzban_node_id is None:
+            continue
+        if node.ip in resolved:
             continue
         found.setdefault(node.ip, {"address": node.ip, "port": 443})
     return list(found.values())
@@ -717,6 +934,32 @@ def _prune(db: Session, known: set[str], keep_batches: int = 30) -> None:
     db.commit()
 
 
+async def _notify_arbitration(settings: dict, result: dict, report: dict,
+                              *, title: str, severity: str, reason: str) -> None:
+    """Событие «почему IP не меняем» (или «менять бесполезно») в ленту и Telegram."""
+    from . import notifications, telegram
+
+    address = str(result.get("address") or "")
+    body = "\n".join([
+        f"{address}:{result.get('port')} — {result.get('reason', '')}",
+        f"Узлы РФ: {report.get('ru_ok')}/{report.get('ru_total')} · "
+        f"зарубеж: {report.get('abroad_ok')}/{report.get('abroad_total')}",
+        f"Вердикт NeuroCat: {report.get('code') or '—'}",
+        f"Вывод: {reason}",
+    ])
+    notifications.record_safe(
+        kind="block", severity=severity, title=f"{title}: {address}", body=body,
+        details={"neurocat": report, "verdict": result.get("verdict", "")},
+        address=address,
+    )
+    await telegram.notify(
+        settings,
+        f"<b>{title}</b>\n{address} — {reason}\n"
+        f"РФ: {report.get('ru_ok')}/{report.get('ru_total')} · "
+        f"{report.get('code') or ''}",
+    )
+
+
 async def run(db: Session, address: str = "") -> dict:
     """Один прогон детекции. Возвращает сводку и сохраняет замеры в историю."""
     settings = settings_store.get_all(db)
@@ -743,6 +986,8 @@ async def run(db: Session, address: str = "") -> dict:
     samples = max(1, min(10, _int(settings, "rf_probe_samples", 2)))
     concurrency = max(1, min(10, _int(settings, "rf_probe_concurrency", 3)))
     check_http = _bool(settings, "rf_probe_http", True)
+    # Кворум узлов РФ: доля, ниже которой адрес считается частично блокированным.
+    min_share = _share_setting(settings)
     # Квота источников считается пробами, поэтому список адресов ограничен:
     # иначе один прогон съедает 250 проб Globalping целиком.
     items = _oldest_first(db, items, max(1, min(50, _int(settings, "rf_probe_max_addresses", 20))))
@@ -777,12 +1022,61 @@ async def run(db: Session, address: str = "") -> dict:
                 if check_http and port in TLS_PORTS and tcp is not None and tcp.ok:
                     http = await measure(client, "http", target, port, settings,
                                          locations, nodes, min(2, samples), state)
-            verdict, reason = decide(tcp, http, port, blackout)
+            verdict, reason = decide(tcp, http, port, blackout, min_share)
             return {"address": target, "port": port, "verdict": verdict,
                     "reason": reason, "tcp": tcp, "http": http}
 
         gathered = await asyncio.gather(*(one(item) for item in items),
                                         return_exceptions=True)
+
+        # Арбитраж спорных замеров: доля ниже кворума, но часть узлов РФ адрес
+        # видит. Одна доля тут не решает: «2 из 5» — это либо частичная
+        # блокировка, либо шумный узел check-host. NeuroCat опрашивает 22 точки
+        # (11 РФ + 11 зарубежных) и отдаёт код: блокировка → ротация разрешена,
+        # «доступно» → ротация отменяется и уходит уведомление.
+        if _bool(settings, "rf_probe_neurocat", True):
+            from . import checks, neurocat
+
+            disputed = [outcome for outcome in gathered
+                        if not isinstance(outcome, Exception)
+                        and outcome.get("tcp") is not None
+                        and neurocat.should_consult(int(outcome["tcp"].ok),
+                                                    int(outcome["tcp"].total),
+                                                    min_share)]
+            # Обратное расхождение: наши пробы прошли, а туннель из панели по
+            # этому адресу стабильно падает. 2–5 проб мало, чтобы отличить
+            # «бан на части маршрутов» от «удачного замера»: прод 10.12 — nl3
+            # «available» 2/2, при этом NeuroCat видел блокировку (5/11).
+            watched: set[str] = set()
+            try:
+                watched = set(checks.failing_addresses(
+                    db, _int(settings, "ping_fail_threshold", 3)))
+            except Exception:  # noqa: BLE001
+                log.exception("детекция РФ: не удалось взять серию провалов чекера")
+            if watched:
+                disputed.extend(
+                    outcome for outcome in gathered
+                    if not isinstance(outcome, Exception)
+                    and outcome.get("address") in watched
+                    and outcome.get("verdict") == "available"
+                    and outcome.get("tcp") is not None
+                    and not neurocat.should_consult(int(outcome["tcp"].ok),
+                                                    int(outcome["tcp"].total),
+                                                    min_share))
+            # Сначала самые «мёртвые»: лимит сервиса — 5 адресов в час.
+            disputed.sort(key=lambda item: item["tcp"].ok / max(1, item["tcp"].total))
+            for outcome in disputed[:8]:
+                answer = outcome["tcp"]
+                report = await neurocat.check(db, client, settings,
+                                              outcome["address"], int(outcome["port"]))
+                change = neurocat.arbitrate(report, int(answer.ok), int(answer.total))
+                if change is None:
+                    if report.get("status") in {"rate_limited", "error"}:
+                        log.info("нейрокот %s: %s", outcome["address"],
+                                 str(report.get("detail") or "")[:160])
+                    continue
+                outcome["verdict"], outcome["reason"] = change
+                outcome["neurocat"] = report
 
     results: list[dict] = []
     for item, outcome in zip(items, gathered):
@@ -795,6 +1089,7 @@ async def run(db: Session, address: str = "") -> dict:
             results.append(outcome)
 
     saved: list[ProbeResult] = []
+    ip_map = {item["address"]: _target_ip(item["address"]) for item in items}
     for result in results:
         for kind in ("tcp", "http"):
             answer: Answer | None = result.get(kind)
@@ -803,6 +1098,7 @@ async def run(db: Session, address: str = "") -> dict:
             saved.append(ProbeResult(
                 batch_id=batch_id,
                 address=result["address"],
+                ip=ip_map.get(result["address"], ""),
                 port=int(result["port"]),
                 kind=kind,
                 source=answer.source,
@@ -812,7 +1108,10 @@ async def run(db: Session, address: str = "") -> dict:
                 probes_total=answer.total,
                 latency_ms=answer.latency_ms,
                 locations=(answer.locations or "")[:120],
-                detail=(answer.detail or result.get("reason", ""))[:400],
+                detail="; ".join(part for part in (
+                    result.get("reason", "") if result.get("neurocat") else "",
+                    answer.detail or "",
+                ) if part)[:400],
             ))
     if saved:
         db.add_all(saved)
@@ -827,6 +1126,21 @@ async def run(db: Session, address: str = "") -> dict:
 
     log.info("детекция РФ: %s адресов — %s", len(results),
              ", ".join(f"{item['address']}={item['verdict']}" for item in results)[:400])
+    # Арбитраж сказал «доступно» или «порт закрыт» — событие в ленту: оператор
+    # должен видеть, почему IP не меняем (или почему менять бесполезно).
+    for result in results:
+        report = result.get("neurocat") or {}
+        if report.get("status") != "ok":
+            continue
+        if result.get("verdict") == "available":
+            await _notify_arbitration(settings, result, report,
+                                      title="Ротация отменена: из РФ адрес доступен",
+                                      severity="ok", reason="блокировки нет")
+        elif str(report.get("code") or "") == "PORT_CLOSED":
+            await _notify_arbitration(settings, result, report,
+                                      title="Смена IP не поможет: порт закрыт на сервере",
+                                      severity="warn",
+                                      reason="фильтрации нет, сервис не слушает порт")
     if blackout:
         log.warning("детекция РФ: контрольный замер не прошёл — похоже на локальное "
                     "глушение/белые списки (%s)", (canary or {}).get("detail", "")[:160])

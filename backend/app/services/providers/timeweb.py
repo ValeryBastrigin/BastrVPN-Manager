@@ -7,12 +7,19 @@
 машины, а не месяц вперёд, как у Hostes и 4vps.
 
 Смена адреса: публичный IPv4 у Timeweb — отдельная сущность аккаунта
-(`/floating-ips`), её можно привязать к серверу и отвязать обратно. Проверено на
-живой машине: `POST /floating-ips` + `POST /floating-ips/{id}/bind` выдаёт второй
-адрес, и он сразу принимает входящие (SSH и порт ноды), поэтому «Заменить» меняет
-IP без пересоздания машины: новый адрес встаёт на место старого, старый
-отвязывается и удаляется. Через `/servers/{id}/ips` так сделать нельзя — Timeweb
-не даёт удалить основной (`is_main`) адрес сервера.
+(`/floating-ips`), её можно привязать к серверу и отвязать обратно. Смена
+делается целиком по API и не требует SSH: заказываем новый floating IPv4,
+привязываем к машине, ждём, пока новый адрес начнёт принимать входящие (порт
+ноды), и только потом отвязываем и удаляем старый. Гость адрес подхватывает
+сам — проверено на живой машине (nl3).
+
+Резервные шаги на случай, если конкретная машина адрес не подхватила,
+включаются настройками и по умолчанию выключены: прописать адрес внутри ОС по
+SSH (`timeweb_guest_config`) или перезагрузить сервер через API
+(`timeweb_reboot_on_bind`). Если новый адрес так и не ответил, он
+отвязывается и удаляется — машина остаётся на старом IP. Через
+`/servers/{id}/ips` менять адрес нельзя: Timeweb не даёт удалить основной
+(`is_main`) адрес сервера.
 
 Документации в открытом виде нет (Redoc на сайте закрыт), схема сверена с
 официальным CLI `timeweb-cloud/twc` (`twc/api/client.py`, `commands/server.py`)
@@ -471,12 +478,13 @@ class TimewebProvider(HostProvider):
         return ok
 
     async def _wait_ip_ready(self, ip: str, timeout: float = 120.0) -> tuple[bool, str]:
-        """Новый адрес принимает входящие? Проверяем SSH и порт ноды.
+        """Новый адрес принимает входящие? Проверяем порт ноды и SSH.
 
         Пока это не подтверждено, старый адрес не снимаем: иначе при сбое
         привязки машина осталась бы без доступного IP.
         """
-        ports = [22, int(self.s.get("marzban_node_port") or 62050)]
+        node_port = int(self.s.get("marzban_node_port") or 62050)
+        ports = [node_port] + ([22] if node_port != 22 else [])
         deadline = time.time() + timeout
         last = "нет ответа"
         while time.time() < deadline:
@@ -491,13 +499,164 @@ class TimewebProvider(HostProvider):
             await asyncio.sleep(8)
         return False, last
 
+    async def _server_action(self, server_id: str, action: str) -> None:
+        """Действие над машиной через API: POST /servers/{id}/action.
+
+        Используется только резервным шагом смены IP: перезагрузка нужна, если
+        гость не увидел привязанный адрес до перезапуска сети.
+        """
+        async with self.client(self._base(), self._headers()) as client:
+            resp = await client.post(f"/servers/{server_id}/action",
+                                     json={"action": action})
+        if resp.status_code >= 400:
+            raise ProviderError(
+                self._describe(f"действие {action}", resp.status_code, resp.text))
+
+    # ── настройка нового адреса внутри гостя ────────────────────────────
+    def _guest_credentials(self) -> dict | None:
+        """Чем войти в машину: ключ панели или root-пароль из настроек.
+
+        Пароль Timeweb отдаёт только в ответе на создание сервера
+        (`hidden-by-api-key-policy` в карточке), поэтому для уже работающих
+        машин остаётся либо ключ из «Автоноды», либо пароль, заданный
+        оператором в настройках.
+        """
+        key = (self.s.get("deploy_ssh_key") or "").strip()
+        password = (self.s.get("timeweb_ssh_password") or "").strip()
+        if not key and not password:
+            return None
+        return {
+            "username": (self.s.get("timeweb_ssh_user") or "root").strip() or "root",
+            "port": int(self.s.get("timeweb_ssh_port") or 22),
+            "key": key,
+            "password": password,
+        }
+
+    async def _guest_connect(self, host: str):
+        """SSH на живой адрес машины. None — если вход нечем выполнить."""
+        creds = self._guest_credentials()
+        if creds is None:
+            return None
+        import asyncssh
+
+        kwargs: dict = {"username": creds["username"], "port": creds["port"],
+                        "known_hosts": None, "connect_timeout": 20}
+        if creds["key"]:
+            kwargs["client_keys"] = [asyncssh.import_private_key(creds["key"])]
+        if creds["password"]:
+            kwargs["password"] = creds["password"]
+        return await asyncssh.connect(host, **kwargs)
+
+    async def _guest_run(self, conn, script: str, action: str) -> str:
+        result = await conn.run("sh -s", input=script, check=False)
+        if result.exit_status:
+            tail = (result.stderr or result.stdout or "").strip()[:200]
+            raise ProviderError(
+                f"Timeweb: {action} — команда в госте вернула {result.exit_status}"
+                + (f": {tail}" if tail else "")
+            )
+        return (result.stdout or "").strip()
+
+    async def _guest_apply_ip(self, conn, new_ip: str) -> str:
+        """Прописать новый адрес в ОС — без этого он не принимает входящие.
+
+        Официальная инструкция Timeweb («Добавление дополнительного IP на
+        Linux-сервер») требует добавить адрес на интерфейс, включить
+        `ip_nonlocal_bind` и сохранить настройку между перезагрузками. Делаем
+        это скриптом и systemd-юнитом: netplan/cloud-init не трогаем, чтобы не
+        потерять основной адрес и не оборвать SSH.
+        """
+        script = "\n".join([
+            "set -eu",
+            "IFACE=$(ip -4 route show default | awk '{print $5; exit}')",
+            '[ -n "$IFACE" ] || { echo "no default route"; exit 3; }',
+            "sysctl -q -w net.ipv4.ip_nonlocal_bind=1 || true",
+            "printf 'net.ipv4.ip_nonlocal_bind=1\\n' "
+            "> /etc/sysctl.d/99-timeweb-extra-ip.conf",
+            f'ip -4 addr replace {new_ip}/32 dev "$IFACE"',
+            "mkdir -p /usr/local/sbin",
+            "cat > /usr/local/sbin/timeweb-extra-ip.sh <<'SH'",
+            "#!/bin/sh",
+            "IFACE=$(ip -4 route show default | awk '{print $5; exit}')",
+            f'[ -n "$IFACE" ] && ip -4 addr replace {new_ip}/32 dev "$IFACE"',
+            "SH",
+            "chmod +x /usr/local/sbin/timeweb-extra-ip.sh",
+            "cat > /etc/systemd/system/timeweb-extra-ip.service <<'UNIT'",
+            "[Unit]",
+            "Description=Extra public IPv4 (BastrVPN panel)",
+            "After=network-online.target",
+            "Wants=network-online.target",
+            "",
+            "[Service]",
+            "Type=oneshot",
+            "RemainAfterExit=yes",
+            "ExecStart=/usr/local/sbin/timeweb-extra-ip.sh",
+            "",
+            "[Install]",
+            "WantedBy=multi-user.target",
+            "UNIT",
+            "systemctl daemon-reload",
+            "systemctl enable timeweb-extra-ip.service >/dev/null 2>&1 || true",
+            "echo APPLIED",
+        ])
+        return await self._guest_run(conn, script,
+                                     f"прописываю адрес {new_ip} в ОС машины")
+
+    async def _guest_revert_ip(self, conn, new_ip: str) -> None:
+        """Убрать адрес и юнит из гостя, если смена не удалась (best effort)."""
+        script = "\n".join([
+            "IFACE=$(ip -4 route show default | awk '{print $5; exit}')",
+            f'[ -n "$IFACE" ] && ip -4 addr del {new_ip}/32 dev "$IFACE" '
+            "2>/dev/null || true",
+            "systemctl disable --now timeweb-extra-ip.service >/dev/null 2>&1 || true",
+            "rm -f /etc/systemd/system/timeweb-extra-ip.service "
+            "/usr/local/sbin/timeweb-extra-ip.sh",
+            "systemctl daemon-reload >/dev/null 2>&1 || true",
+        ])
+        try:
+            await conn.run("sh -s", input=script, check=False)
+        except Exception:  # noqa: BLE001
+            # Машина могла уже потерять связь — откат в аккаунте сделает вызывающий.
+            pass
+
+    async def _guest_drop_ip(self, conn, old_ip: str) -> bool:
+        """Снять прежний адрес с интерфейса, когда новый уже подтверждён."""
+        script = "\n".join([
+            "IFACE=$(ip -4 route show default | awk '{print $5; exit}')",
+            f'[ -n "$IFACE" ] && ip -4 addr del {old_ip}/32 dev "$IFACE" '
+            "2>/dev/null || true",
+            f'ip -4 addr show | grep -q " {old_ip}/" && echo STILL || echo DROPPED',
+        ])
+        out = await self._guest_run(conn, script, f"снимаю старый адрес {old_ip}")
+        return "DROPPED" in out
+
+    @staticmethod
+    async def _guest_close(conn) -> None:
+        """Закрыть SSH-сессию, не роняя пайп из-за ошибок закрытия."""
+        if conn is None:
+            return
+        try:
+            conn.close()
+            await conn.wait_closed()
+        except Exception:  # noqa: BLE001
+            pass
+
     async def change_ip(self, server_id: str) -> dict:
         """Смена адреса: новый публичный IPv4 вместо старого, машина та же.
 
-        Порядок выбран так, чтобы нода не оставалась без доступного адреса:
-        сначала заказываем и привязываем новый IPv4 и убеждаемся, что он
-        принимает входящие (SSH и порт ноды), и только потом снимаем старый.
-        Если новый не поднялся — откатываем его и оставляем старую машину живой.
+        Основной путь — только API: заказать floating IPv4, привязать к серверу,
+        дождаться, пока новый адрес начнёт принимать входящие (порт ноды), и
+        только потом отвязать и удалить старый. Гость адрес подхватывает сам,
+        SSH и root-пароль для смены IP не нужны.
+
+        Резервные шаги (на случай, если машина адрес не подхватила) включаются
+        настройками и по умолчанию выключены:
+          * `timeweb_guest_config` — прописать адрес в ОС по SSH (нужен ключ
+            «Автоноды» или root-пароль в настройках);
+          * `timeweb_reboot_on_bind` — перезагрузить машину через API, чтобы
+            гость увидел новый адрес при старте сети.
+        Если ни один способ не дал ответа, новый адрес отвязывается и удаляется:
+        машина остаётся на старом IP, платный адрес в аккаунте не висит.
 
         Раньше здесь покупался «дополнительный» адрес через
         `POST /servers/{id}/ips`, а основной оставался на сервере навсегда: у
@@ -521,26 +680,58 @@ class TimewebProvider(HostProvider):
                 "смена IP невозможна, повторите позже"
             )
 
-        fresh = await self._create_floating_ip(zone, bool(old.get("is_ddos_guard")))
+        # SSH — необязательный резерв. Основной путь работает без него, поэтому
+        # отсутствие ключа/пароля больше не останавливает смену адреса.
+        guest = None
+        note = ""
+        if self._bool_setting("timeweb_guest_config", False):
+            if self._guest_credentials() is None:
+                note = ("прописать адрес в ОС нечем: не задан ни ключ «Авто-ноды», "
+                        "ни «Timeweb: root-пароль ноды»")
+            else:
+                try:
+                    guest = await self._guest_connect(old_ip)
+                except Exception as exc:  # noqa: BLE001
+                    note = f"SSH на {old_ip} не поднялся ({type(exc).__name__})"
+
+        try:
+            fresh = await self._create_floating_ip(zone, bool(old.get("is_ddos_guard")))
+        except Exception:
+            await self._guest_close(guest)
+            raise
         new_id = str(fresh.get("id") or "")
         new_ip = str(fresh.get("ip") or "").strip()
         if not new_id or not new_ip:
+            await self._guest_close(guest)
             raise ProviderError(
                 "Timeweb: не удалось заказать новый IPv4 (свободных адресов в зоне "
                 f"{zone} нет?) — старый {old_ip} не тронут, повторите позже"
             )
+        applied = False
         try:
             await self._bind_floating_ip(new_id, server_id)
-            ready, detail = await self._wait_ip_ready(new_ip)
+            # Гость обычно видит привязанный адрес сразу: сначала даём ему время.
+            ready, detail = await self._wait_ip_ready(new_ip, timeout=90)
+            if not ready and guest is not None:
+                await self._guest_apply_ip(guest, new_ip)
+                applied = True
+                ready, detail = await self._wait_ip_ready(new_ip, timeout=120)
+            if not ready and self._bool_setting("timeweb_reboot_on_bind", False):
+                await self._server_action(server_id, "reboot")
+                ready, detail = await self._wait_ip_ready(new_ip, timeout=300)
             if not ready:
                 raise ProviderError(
-                    f"Timeweb: адрес {new_ip} выдан, но не принимает входящие "
-                    f"({detail}). Оставил старый {old_ip} — машина работает, "
+                    f"Timeweb: адрес {new_ip} привязан к серверу, но не принимает "
+                    f"входящие ({detail}). Вернул старый {old_ip} — машина работает, "
                     "повторите смену позже"
+                    + (f". Резерв: {note}" if note else "")
                 )
         except Exception:
             # Платный адрес не должен висеть в аккаунте после неудачной попытки.
+            if applied:
+                await self._guest_revert_ip(guest, new_ip)
             await self._drop_floating_ip(new_id)
+            await self._guest_close(guest)
             raise
 
         released: list[str] = []
@@ -551,6 +742,18 @@ class TimewebProvider(HostProvider):
                     continue
                 if await self._drop_floating_ip(str(row.get("id") or "")):
                     released.append(ip)
+        # Из гостя адрес снимаем только когда туда же его и прописали: если
+        # нового адреса в ОС не касались, старый после отвязки всё равно не
+        # маршрутизируется и исчезнет при следующей перезагрузке.
+        if applied:
+            for ip in released:
+                try:
+                    await self._guest_drop_ip(guest, ip)
+                except Exception:  # noqa: BLE001
+                    pass
+        await self._guest_close(guest)
+        self._warn_unreleased(current, released)
+
         kept = [str(row.get("ip") or "") for row in current
                 if str(row.get("ip") or "") not in released and row.get("ip")]
         return {
@@ -560,7 +763,22 @@ class TimewebProvider(HostProvider):
             "released": released,
             "kept_old": bool(kept),
             "zone": zone,
+            "guest_applied": applied,
+            "api_only": not applied,
+            "note": note,
         }
+
+    @staticmethod
+    def _warn_unreleased(current: list[dict], released: list[str]) -> None:
+        """Предупредить в лог, если старый платный адрес остался в аккаунте."""
+        left = [str(row.get("ip") or "") for row in current
+                if row.get("ip") and str(row.get("ip")) not in released]
+        if left:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "Timeweb: старые адреса остались в аккаунте (%s): удаление "
+                "выключено настройкой timeweb_delete_extra_ips", ", ".join(left))
 
     async def delete_server(self, server_id: str) -> dict:
         if not self.configured:
